@@ -25,6 +25,7 @@ import piclock_glass as glass
 import piclock_pt
 import piclock_vport
 import piclock_update
+import piclock_convert
 
 from piclock_core import (MTCReceiver, SyncEngine, PlayerBase, TCRate, RATE_NAMES,
                           parse_tc, normalize_fps)
@@ -40,7 +41,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.2"
+VERSION = "1.3"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -495,6 +496,20 @@ def setup_theme(root):
           indicatorbackground=[("selected", C["accent"]), ("active", C["btnhov"])],
           upperbordercolor=[("selected", C["accent"])],
           lowerbordercolor=[("selected", C["accent"])])
+    _radio_style(s)
+
+
+def _radio_style(s):
+    s.configure("Card.TRadiobutton", background=C["card"], foreground=C["text2"],
+                indicatorbackground=C["field"], indicatorforeground="white",
+                upperbordercolor=C["fieldbd"], lowerbordercolor=C["fieldbd"],
+                indicatormargin=(0, 0, 8, 0), focuscolor=C["card"], padding=(0, 2))
+    s.map("Card.TRadiobutton",
+          background=[("active", C["card"])],
+          foreground=[("disabled", C["disabled"]), ("selected", C["bright"]), ("active", C["bright"])],
+          indicatorbackground=[("selected", C["accent"]), ("active", C["btnhov"])],
+          upperbordercolor=[("selected", C["accent"])],
+          lowerbordercolor=[("selected", C["accent"])])
 
 
 def card(parent):
@@ -522,6 +537,9 @@ class App:
         self._lock_shown = False
         self._update_status = ""      # shown in the footer while an update downloads
         self._restart_path = None     # set when an update is installed
+        self._pt_last = None          # last Pro Tools session found (for "Save to")
+        self._conv_cancel = None      # threading.Event while a conversion runs
+        self._conv_state = {}         # remembered choices of the convert pop-up
 
         root.title("%s %s" % (APP, VERSION))
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -849,6 +867,8 @@ class App:
         self.open_btn = ttk.Button(f, text="Open video…", style="Accent.TButton",
                                    command=self.choose_video)
         self.open_btn.pack(side="right")
+        self.conv_btn = ttk.Button(f, text="Convert video…", width=16, command=self.convert_video)
+        self.conv_btn.pack(side="right", padx=(0, 6))
 
         f = self._row(g, 1, "Video screen")
         self.monitors = list_monitors(self.root)
@@ -1150,6 +1170,8 @@ class App:
         self._pt_scanning = False
         first, self._pt_first = self._pt_first, False
         can_load = isinstance(self.player, VLCPlayer) and not self.loading
+        if r:
+            self._pt_last = r
         if r and r["video"] != self._pt_seen and can_load:
             self._pt_seen = r["video"]
             log("Pro Tools session %s -> %s" % (r["session"], r["video"]))
@@ -1161,6 +1183,275 @@ class App:
             if last and os.path.isfile(last):
                 self.load_video(last)
         self.root.after(self.PT_SCAN_EVERY_MS, self._pt_scan)
+
+    # ---------------- convert ----------------
+    VIDEO_TYPES = [("Video", "*.mov *.mp4 *.mxf *.avi *.mkv *.m4v *.mpg *.mts *.webm *.wmv"), ("All files", "*.*")]
+
+    def convert_video(self):
+        if self._conv_cancel:                      # button reads "Cancel" while converting
+            if self._dialog("Stop converting?", buttons=(("Keep going", False, True), ("Stop", True, False))):
+                self._conv_cancel.set()
+            return
+        ff = piclock_convert.find_ffmpeg()
+        if not ff:
+            self._ffmpeg_offer()
+            return
+        src = filedialog.askopenfilename(title="Convert video for Pro Tools", filetypes=self.VIDEO_TYPES)
+        if not src:
+            return
+        src = os.path.normpath(src)
+        self.root.config(cursor="watch")
+        self.root.update()
+        try:
+            info = piclock_convert.probe(ff[1], src)
+        except Exception as e:
+            log("probe: %r" % e)
+            self._dialog("Can't read this video", note=str(e), warn=True)
+            return
+        finally:
+            self.root.config(cursor="")
+        opts = self._convert_dialog(src, info)
+        if opts:
+            self._convert_start(ff[0], src, info, opts)
+
+    def _convert_folder(self, src):
+        if os.environ.get("PICLOCK_CONVERT_DIR"):          # for testing
+            return os.environ["PICLOCK_CONVERT_DIR"]
+        r = self._pt_last
+        if r and r.get("session") and os.path.isdir(r["session"]):
+            return os.path.join(r["session"], "Video Files")
+        return os.path.dirname(src)
+
+    def _convert_dialog(self, src, info):
+        """The pop-up: frame rate, timecode stamp, where to save. Returns options or None."""
+        pc = piclock_convert
+        st = self._conv_state
+        orig = info["rate"]
+        src_nom = pc.RATE[orig][3] if orig else None
+        rate_var = tk.StringVar(value=orig or pc.nearest_rate(info["fps"]))
+        has_tc = bool(info["timecode"])
+
+        def tc_at(rate):
+            base = info["timecode"] or self.start_var.get().strip() or "01:00:00:00"
+            try:
+                return pc.tc_for_rate(base, rate, src_nom if has_tc else None)
+            except ValueError:
+                return base
+        stamp_var = tk.BooleanVar(value=st.get("stamp", True))
+        burn_var = tk.BooleanVar(value=st.get("burn", False))
+        tc_var = tk.StringVar(value=tc_at(rate_var.get()))
+        folder = {"v": self._convert_folder(src)}
+        edited = {"v": False}
+        widgets = {}
+
+        def body(col):
+            dim = "%s×%s" % (info["width"], info["height"])
+            fps = ("%.3f" % info["fps"]).rstrip("0").rstrip(".") if info["fps"] else "?"
+            L = int(info["duration"])
+            line = "%s  ·  %s fps  ·  %d:%02d:%02d  ·  %s" % (
+                dim, fps, L // 3600, L // 60 % 60, L % 60,
+                "timecode %s" % info["timecode"] if has_tc else "no timecode")
+            tk.Label(col, text=os.path.basename(src), bg=C["card"], fg=C["text"], font=(UI, 10)).pack(anchor="w", pady=(6, 0))
+            tk.Label(col, text=line, bg=C["card"], fg=C["text2"], font=(UI, 9)).pack(anchor="w")
+
+            def section(text):
+                tk.Label(col, text=text, bg=C["card"], fg=C["muted"], font=(UI, 8, "bold")).pack(anchor="w", pady=(14, 2))
+
+            section("FRAME RATE")
+            g = tk.Frame(col, bg=C["card"])
+            g.pack(anchor="w", fill="x")
+            keep = "Keep original (%s fps)" % orig if orig else "Keep original (%s fps isn't standard)" % fps
+            rb = ttk.Radiobutton(g, text=keep, value=orig or "-", variable=rate_var, style="Card.TRadiobutton")
+            rb.grid(row=0, column=0, columnspan=4, sticky="w")
+            if not orig:
+                rb.state(["disabled"])
+            others = [r[0] for r in pc.RATES if r[0] != orig]
+            for i, name in enumerate(others):
+                ttk.Radiobutton(g, text="%s fps" % name, value=name, variable=rate_var,
+                                style="Card.TRadiobutton").grid(row=1 + i // 4, column=i % 4, sticky="w", padx=(0, 18))
+            widgets["fmt"] = tk.Label(col, text="", bg=C["card"], fg=C["text2"], font=(UI, 9))
+            widgets["fmt"].pack(anchor="w", pady=(4, 0))
+
+            section("TIMECODE")
+            row = tk.Frame(col, bg=C["card"])
+            row.pack(anchor="w", fill="x")
+            ttk.Checkbutton(row, text="Stamp timecode", variable=stamp_var, style="Card.TCheckbutton",
+                            command=refresh).pack(side="left")
+            e = ttk.Entry(row, textvariable=tc_var, width=13, font=(MONO, 11))
+            e.pack(side="left", padx=(10, 0))
+            e.bind("<Key>", lambda ev: edited.__setitem__("v", True))
+            widgets["tc"] = e
+            widgets["burn"] = ttk.Checkbutton(row, text="Burn into picture", variable=burn_var,
+                                              style="Card.TCheckbutton")
+            widgets["burn"].pack(side="left", padx=(16, 0))
+            widgets["tcnote"] = tk.Label(col, text="", bg=C["card"], fg=C["text2"], font=(UI, 9), justify="left")
+            widgets["tcnote"].pack(anchor="w", pady=(4, 0))
+
+            section("SAVE TO")
+            row = tk.Frame(col, bg=C["card"])
+            row.pack(anchor="w", fill="x")
+            widgets["dst"] = tk.Label(row, text="", bg=C["card"], fg=C["text"], font=(UI, 9),
+                                      justify="left", wraplength=400)
+            widgets["dst"].pack(side="left")
+
+            def change():
+                d = filedialog.askdirectory(parent=col, initialdir=folder["v"] if os.path.isdir(folder["v"])
+                                            else os.path.dirname(src), title="Save converted video to")
+                if d:
+                    folder["v"] = os.path.normpath(d)
+                    refresh()
+            ttk.Button(row, text="Change…", command=change).pack(side="right", padx=(12, 0))
+            widgets["err"] = tk.Label(col, text="", bg=C["card"], fg=C["red"], font=(UI, 9))
+            widgets["err"].pack(anchor="w", pady=(8, 0))
+            rate_var.trace_add("write", lambda *_: (None if edited["v"] else tc_var.set(tc_at(rate_var.get())),
+                                                    refresh()))
+            if st.get("error"):
+                widgets["err"].config(text=st.pop("error"))
+            refresh()
+
+        def refresh():
+            r = pc.RATE.get(rate_var.get())
+            if r:
+                widgets["fmt"].config(text="→ 1920×1080  ·  DNxHD %d  ·  PCM 48 kHz%s" % (
+                    r[4], "" if r[4] == 36 else "   (DNxHD 36 only exists at 23.976 / 24 / 25)"))
+            on = stamp_var.get()
+            widgets["tc"].state(["!disabled"] if on else ["disabled"])
+            widgets["burn"].state(["!disabled"] if on else ["disabled"])
+            widgets["tcnote"].config(text=("From the video file" if has_tc else
+                                           "The video has no timecode: this is PicLock's current start TC")
+                                     if on else "The new file will have no timecode")
+            widgets["dst"].config(text=os.path.join(folder["v"], pc.output_name(src)))
+
+        while True:
+            v = self._dialog("Convert for Pro Tools", body=body,
+                             buttons=(("Cancel", None, False), ("Convert", True, True)))
+            if not v:
+                return None
+            rate = rate_var.get()
+            st["stamp"], st["burn"] = stamp_var.get(), burn_var.get()
+            tc = None
+            if stamp_var.get():
+                try:
+                    tc = pc.tc_for_rate(tc_var.get(), rate)
+                except ValueError as e:
+                    st["error"] = "Timecode: %s" % e
+                    continue
+            dst = os.path.join(folder["v"], pc.output_name(src))
+            if os.path.normcase(dst) == os.path.normcase(src):
+                st["error"] = "That would overwrite the original: choose another folder."
+                continue
+            if self._current_video and os.path.normcase(dst) == os.path.normcase(self._current_video):
+                st["error"] = "That file is open in PicLock right now: choose another folder."
+                continue
+            if os.path.exists(dst) and not self._dialog(
+                    "Replace %s?" % os.path.basename(dst), note="A file with this name is already there.",
+                    buttons=(("Cancel", False, False), ("Replace", True, True)), warn=True):
+                continue
+            return {"rate": rate, "tc": tc, "burn": bool(tc) and burn_var.get(), "dst": dst}
+
+    def _convert_start(self, ffmpeg, src, info, o):
+        try:
+            os.makedirs(os.path.dirname(o["dst"]), exist_ok=True)
+        except OSError as e:
+            self._dialog("Can't save there", note=str(e), warn=True)
+            return
+        self._conv_cancel = threading.Event()
+        self._conv_prog = 0.0
+        self._conv_result = None
+        self._conv_t0 = time.time()
+        self.conv_btn.config(text="Cancel  0 %")
+        log("convert %s -> %s (%s fps, tc %s, burn %s)" % (src, o["dst"], o["rate"], o["tc"], o["burn"]))
+
+        def work():
+            try:
+                err = piclock_convert.convert(ffmpeg, src, o["dst"], info, o["rate"], o["tc"], o["burn"],
+                                              progress=lambda f: setattr(self, "_conv_prog", f),
+                                              cancel=self._conv_cancel, log=log)
+            except Exception as e:
+                log(traceback.format_exc())
+                err = str(e)
+            self._conv_result = ("done", err)
+        threading.Thread(target=work, daemon=True).start()
+        self._convert_poll(o)
+
+    def _convert_poll(self, o):
+        if self._conv_result is None:
+            self.conv_btn.config(text="Cancel  %d %%" % (self._conv_prog * 100))
+            self.root.after(250, lambda: self._convert_poll(o))
+            return
+        err = self._conv_result[1]
+        self._conv_cancel = None
+        self.conv_btn.config(text="Convert video…")
+        if err == "cancelled":
+            log("convert cancelled")
+            return
+        if err:
+            self._dialog("The conversion didn't work", note=err, warn=True)
+            return
+        took = int(time.time() - self._conv_t0)
+        log("converted in %ds" % took)
+        dst = os.path.normpath(o["dst"])
+        if o["tc"]:
+            self.cfg["start_tc_by_file"][dst] = o["tc"]
+            self.start_var.set(o["tc"])
+        if self.video_win.state() == "withdrawn":
+            self.apply_video_placement(restore=True)
+        self.load_video(dst)
+        self._update_status = "Converted in %d:%02d" % (took // 60, took % 60)
+        self.root.after(8000, lambda: setattr(self, "_update_status", ""))
+
+    def _ffmpeg_offer(self):
+        self.root.config(cursor="watch")
+        self.root.update()
+        try:
+            info = piclock_convert.ffmpeg_download_info()
+        except Exception as e:
+            log("ffmpeg info: %r" % e)
+            info = None
+        finally:
+            self.root.config(cursor="")
+        if not info:
+            self._dialog("Converting needs ffmpeg", warn=True,
+                         note="PicLock couldn't reach GitHub to download it. Check the internet "
+                              "connection, or install Shutter Encoder (PicLock uses its ffmpeg).")
+            return
+        if not self._dialog("Converting needs ffmpeg",
+                            note="ffmpeg is the free video engine Shutter Encoder also uses. PicLock can "
+                                 "download it now (%d MB, from github.com/BtbN/FFmpeg-Builds) and keeps it "
+                                 "for next time." % (info["size"] // 1048576),
+                            buttons=(("Cancel", False, False), ("Download", True, True))):
+            return
+        self._conv_cancel = threading.Event()
+        self._conv_prog = 0.0
+        self._conv_result = None
+
+        def work():
+            try:
+                ok = piclock_convert.download_ffmpeg(info, lambda f: setattr(self, "_conv_prog", f),
+                                                     self._conv_cancel)
+                err = None if ok else "ffmpeg didn't unpack"
+            except Exception as e:
+                log("ffmpeg download: %r" % e)
+                err = str(e)
+            self._conv_result = ("dl", err)
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            if self._conv_result is None:
+                self.conv_btn.config(text="Cancel  %d %%" % (self._conv_prog * 100))
+                self._update_status = "Downloading ffmpeg…  %d %%" % (self._conv_prog * 100)
+                self.root.after(250, poll)
+                return
+            err = self._conv_result[1]
+            self._conv_cancel = None
+            self._update_status = ""
+            self.conv_btn.config(text="Convert video…")
+            if err and err != "cancelled":
+                self._dialog("ffmpeg didn't download", note=err, warn=True)
+            elif not err:
+                log("ffmpeg downloaded")
+                self.convert_video()
+        poll()
 
     def choose_video(self):
         path = filedialog.askopenfilename(
@@ -1183,9 +1474,12 @@ class App:
         tc = self.cfg["start_tc_by_file"].get(path)
         if tc:
             self.start_var.set(tc)
+        self._embedded_tc = None
 
         def work():
             err = None
+            if not tc:      # no start TC chosen for this file yet: use the file's own
+                self._embedded_tc = piclock_convert.read_mov_timecode(path)
             try:
                 with self.engine.lock:
                     self.player.load(path)
@@ -1213,7 +1507,13 @@ class App:
             info += "  ·  from Pro Tools session %s" % self._load_from_pt
         self.vinfo.config(text=info)
         self.cfg["last_video"] = path
+        emb = self._embedded_tc
+        if emb and path not in self.cfg["start_tc_by_file"]:
+            log("start TC from the video file: %s" % emb)
+            self.start_var.set(emb)
         self.apply_start_tc()
+        if emb and self.start_var.get() == emb:
+            self._start_msg("Read from the video file")
         save_settings(self.cfg)
 
     def _start_msg(self, text, error=False):
@@ -1343,6 +1643,8 @@ class App:
         self.root.after(50, self._tick)
 
     def quit(self):
+        if self._conv_cancel:
+            self._conv_cancel.set()      # stops ffmpeg and removes the unfinished file
         try:
             self.cfg["window_geom"] = self.root.geometry()
             self._remember_video_geom()

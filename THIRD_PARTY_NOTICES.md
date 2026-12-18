@@ -29,6 +29,13 @@ used to create the "PicLock MTC" MIDI port.
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
+## ffmpeg (not bundled)
+
+Convert video runs ffmpeg as a separate program. PicLock does not include it: it uses one already
+installed (for example Shutter Encoder's), or downloads the LGPL build from
+https://github.com/BtbN/FFmpeg-Builds into `%LOCALAPPDATA%\PicLock\ffmpeg` when you agree to it.
+FFmpeg is licensed under the LGPL v2.1 or later: https://ffmpeg.org/legal.html
+
 ## Python packages bundled into PicLock.exe
 
 - [python-vlc](https://pypi.org/project/python-vlc/) (LGPL-2.1+) - VLC bindings; VLC itself is not bundled.

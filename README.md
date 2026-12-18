@@ -12,6 +12,11 @@ audio; PicLock keeps the picture locked to it in VLC.
 - 23.976 / 24 / 25 / 29.97 NDF / 29.97 DF / 30 fps.
 - Finds the session open in Pro Tools and loads its video from the session's `Video Files` folder.
 - Makes its own MIDI port, **PicLock MTC**, on Windows 11 with Windows MIDI Services, so no loopMIDI is needed.
+- **Convert video…** turns any video into a Pro Tools-ready file: 1920×1080 DNxHD (36 at 23.976/24/25 fps,
+  45/75/90 at higher rates), 16-bit 48 kHz PCM, .mov. A pop-up lets you keep the frame rate or change it, and
+  stamp a start timecode (and burn it into the picture). It saves next to the session's `Video Files` and
+  loads the result. Uses ffmpeg: Shutter Encoder's if installed, otherwise PicLock offers to download it.
+- Reads the start timecode stored in a .mov and sets *Video starts at TC* by itself.
 - Updates itself: when a new release is published here, PicLock offers it on its next start;
   **Check for updates** (bottom right of the main window) checks any time.
 
@@ -86,6 +91,7 @@ Double-click `build_exe.bat`. It downloads [uv](https://docs.astral.sh/uv/) if n
 | `piclock_splash.py` | the splash window; artwork in `splash_*.bin` (`make_splash.py` redraws it) |
 | `piclock_pt.py` | finds the video of the open Pro Tools session |
 | `piclock_vport.py` | creates the "PicLock MTC" port (Windows MIDI Services) |
+| `piclock_convert.py` | Convert video (ffmpeg) and reading a .mov's start timecode |
 | `piclock_update.py` | update check and install from this repository's releases |
 | `Windows.Devices.Midi2.dll` | Microsoft's Windows MIDI Services API (MIT) - see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 | `PicLock.spec` | PyInstaller build settings |
