@@ -41,7 +41,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.3"
+VERSION = "1.4"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -540,6 +540,8 @@ class App:
         self._pt_last = None          # last Pro Tools session found (for "Save to")
         self._conv_cancel = None      # threading.Event while a conversion runs
         self._conv_state = {}         # remembered choices of the convert pop-up
+        self._conv_sizes = {}         # session video -> size at the last scan (still copying?)
+        self._offering = False        # a "new video in the session" pop-up is open
 
         root.title("%s %s" % (APP, VERSION))
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -919,7 +921,7 @@ class App:
             self.upd_link.place_at(W - edge, y)
 
     # ---------------- dark dialog ----------------
-    def _dialog(self, heading, body=None, note="", buttons=(("OK", True, True),), warn=False):
+    def _dialog(self, heading, body=None, note="", buttons=(("OK", True, True),), warn=False, front=False):
         """Small dark modal dialog. buttons: (text, value, is_default). Returns value."""
         d = tk.Toplevel(self.root, bg=C["bg"])
         d.withdraw()
@@ -967,7 +969,9 @@ class App:
             b.pack(side="right", padx=(8, 0))
             if dflt:
                 default_btn = b
-        cancel_v = result["v"]
+        # Esc / the window's X = the "no" button (Cancel, Later, Not now, Keep going ...)
+        cancel_v = next((v for _, v, _d in buttons if not v), result["v"])
+        result["v"] = cancel_v
         d.bind("<Return>", lambda e: (d.focus_get().invoke() if isinstance(d.focus_get(), ttk.Button)
                                       else close(cancel_v)))
         d.bind("<Escape>", lambda e: close(cancel_v))
@@ -979,6 +983,10 @@ class App:
         d.geometry("+%d+%d" % (max(0, x), max(0, y)))
         d.deiconify()
         win_dark_titlebar(d)
+        if front:          # pops up over Pro Tools
+            d.attributes("-topmost", True)
+            d.lift()
+            d.focus_force()
         d.grab_set()
         if default_btn:
             default_btn.focus_set()
@@ -1183,6 +1191,57 @@ class App:
             if last and os.path.isfile(last):
                 self.load_video(last)
         self.root.after(self.PT_SCAN_EVERY_MS, self._pt_scan)
+        if r and r.get("unconverted"):
+            self.root.after(0, lambda: self._offer_session_convert(r))
+
+    def _offer_session_convert(self, r):
+        """A video that isn't DNxHD was put in the session's Video Files: offer to convert it."""
+        if self._offering or self._conv_cancel or self.loading or self.mtc.snapshot().playing:
+            return
+        declined = self.cfg.setdefault("convert_declined", [])
+        for src in r["unconverted"]:
+            try:
+                st = os.stat(src)
+            except OSError:
+                continue
+            key = "%s|%d|%d" % (os.path.normcase(src), st.st_size, int(st.st_mtime))
+            prev, self._conv_sizes[src] = self._conv_sizes.get(src), st.st_size
+            if key in declined or prev != st.st_size or not st.st_size:
+                continue                      # said "Not now", or new / still being copied
+            ff = piclock_convert.find_ffmpeg()
+            if not ff:
+                self._offering = True
+                try:
+                    if self._dialog("New video in %s" % r["session_name"], front=True,
+                                    note="%s isn't DNxHD yet. Converting it needs ffmpeg."
+                                         % os.path.basename(src),
+                                    buttons=(("Not now", False, False), ("Get ffmpeg", True, True))):
+                        self._ffmpeg_offer(then=lambda: self._offer_session_convert(r))
+                    else:
+                        declined.append(key)
+                        save_settings(self.cfg)
+                finally:
+                    self._offering = False
+                return
+            try:
+                info = piclock_convert.probe(ff[1], src)
+            except Exception as e:
+                log("session video %s: %r" % (src, e))     # maybe still copying: try next scan
+                continue
+            log("session video needs converting: %s" % src)
+            self._offering = True
+            try:
+                opts = self._convert_dialog(src, info, heading="New video in %s" % r["session_name"],
+                                            folder=os.path.dirname(src), cancel_text="Not now", front=True)
+            finally:
+                self._offering = False
+            if opts:
+                self._convert_start(ff[0], src, info, opts)
+            else:
+                declined.append(key)
+                del declined[:-200]
+                save_settings(self.cfg)
+            return
 
     # ---------------- convert ----------------
     VIDEO_TYPES = [("Video", "*.mov *.mp4 *.mxf *.avi *.mkv *.m4v *.mpg *.mts *.webm *.wmv"), ("All files", "*.*")]
@@ -1222,7 +1281,8 @@ class App:
             return os.path.join(r["session"], "Video Files")
         return os.path.dirname(src)
 
-    def _convert_dialog(self, src, info):
+    def _convert_dialog(self, src, info, heading="Convert for Pro Tools", folder=None,
+                        cancel_text="Cancel", front=False):
         """The pop-up: frame rate, timecode stamp, where to save. Returns options or None."""
         pc = piclock_convert
         st = self._conv_state
@@ -1240,7 +1300,7 @@ class App:
         stamp_var = tk.BooleanVar(value=st.get("stamp", True))
         burn_var = tk.BooleanVar(value=st.get("burn", False))
         tc_var = tk.StringVar(value=tc_at(rate_var.get()))
-        folder = {"v": self._convert_folder(src)}
+        folder = {"v": folder or self._convert_folder(src)}
         edited = {"v": False}
         widgets = {}
 
@@ -1323,8 +1383,8 @@ class App:
             widgets["dst"].config(text=os.path.join(folder["v"], pc.output_name(src)))
 
         while True:
-            v = self._dialog("Convert for Pro Tools", body=body,
-                             buttons=(("Cancel", None, False), ("Convert", True, True)))
+            v = self._dialog(heading, body=body, front=front,
+                             buttons=((cancel_text, None, False), ("Convert", True, True)))
             if not v:
                 return None
             rate = rate_var.get()
@@ -1400,7 +1460,7 @@ class App:
         self._update_status = "Converted in %d:%02d" % (took // 60, took % 60)
         self.root.after(8000, lambda: setattr(self, "_update_status", ""))
 
-    def _ffmpeg_offer(self):
+    def _ffmpeg_offer(self, then=None):
         self.root.config(cursor="watch")
         self.root.update()
         try:
@@ -1450,7 +1510,7 @@ class App:
                 self._dialog("ffmpeg didn't download", note=err, warn=True)
             elif not err:
                 log("ffmpeg downloaded")
-                self.convert_video()
+                (then or self.convert_video)()
         poll()
 
     def choose_video(self):

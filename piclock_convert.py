@@ -174,55 +174,85 @@ def tc_for_rate(text, rate_name, src_nominal=None):
     return "%02d:%02d:%02d%s%02d" % (h, m, s, ";" if drop else ":", f)
 
 
-def read_mov_timecode(path):
-    """Start timecode of a QuickTime/MP4 file's timecode track, or None."""
+def _read_moov(f):
+    """The 'moov' atom of a QuickTime / MP4 file (bytes) or None."""
+    size = os.fstat(f.fileno()).st_size
+    pos = 0
+    while pos + 8 <= size:
+        f.seek(pos)
+        n, typ = struct.unpack(">I4s", f.read(8))
+        hdr = 8
+        if n == 1:
+            n = struct.unpack(">Q", f.read(8))[0]
+            hdr = 16
+        elif n == 0:
+            n = size - pos
+        if n < hdr:
+            return None
+        if typ == b"moov":
+            return f.read(n - hdr) if n <= 256 << 20 else None
+        pos += n
+    return None
+
+
+def _atoms(buf):
+    i = 0
+    while i + 8 <= len(buf):
+        n, typ = struct.unpack(">I4s", buf[i:i + 8])
+        hdr = 8
+        if n == 1:
+            n = struct.unpack(">Q", buf[i + 8:i + 16])[0]
+            hdr = 16
+        elif n == 0:
+            n = len(buf) - i
+        if n < hdr:
+            return
+        yield typ, buf[i + hdr:i + n]
+        i += n
+
+
+def _child(buf, *path_):
+    for name in path_:
+        buf = next((b for t, b in _atoms(buf) if t == name), None)
+        if buf is None:
+            return None
+    return buf
+
+
+def read_mov_codec(path):
+    """Video codec fourcc of a QuickTime / MP4 file ('AVdn' = DNxHD, 'avc1' = H.264 ...) or None."""
     try:
         with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            moov = None
-            pos = 0
-            while pos + 8 <= size:
-                f.seek(pos)
-                n, typ = struct.unpack(">I4s", f.read(8))
-                hdr = 8
-                if n == 1:
-                    n = struct.unpack(">Q", f.read(8))[0]
-                    hdr = 16
-                elif n == 0:
-                    n = size - pos
-                if n < hdr:
-                    return None
-                if typ == b"moov":
-                    if n > 256 << 20:
-                        return None
-                    moov = f.read(n - hdr)
-                    break
-                pos += n
+            moov = _read_moov(f)
+        if not moov:
+            return None
+        for typ, trak in _atoms(moov):
+            if typ != b"trak":
+                continue
+            mdia = _child(trak, b"mdia")
+            hdlr = _child(mdia, b"hdlr") if mdia else None
+            if hdlr and hdlr[8:12] == b"vide":
+                stsd = _child(mdia, b"minf", b"stbl", b"stsd")
+                if stsd and len(stsd) >= 16:
+                    return stsd[12:16].decode("latin-1")
+    except (OSError, struct.error):
+        return None
+    return None
+
+
+def is_pro_tools_ready(path):
+    """True for a DNxHD .mov (what Convert video makes)."""
+    return path.lower().endswith(".mov") and read_mov_codec(path) == "AVdn"
+
+
+def read_mov_timecode(path):
+    """Start timecode of a QuickTime/MP4 file's timecode track, or None."""
+    atoms, child = _atoms, _child
+    try:
+        with open(path, "rb") as f:
+            moov = _read_moov(f)
             if moov is None:
                 return None
-
-            def atoms(buf):
-                i = 0
-                while i + 8 <= len(buf):
-                    n, typ = struct.unpack(">I4s", buf[i:i + 8])
-                    hdr = 8
-                    if n == 1:
-                        n = struct.unpack(">Q", buf[i + 8:i + 16])[0]
-                        hdr = 16
-                    elif n == 0:
-                        n = len(buf) - i
-                    if n < hdr:
-                        return
-                    yield typ, buf[i + hdr:i + n]
-                    i += n
-
-            def child(buf, *path_):
-                for name in path_:
-                    buf = next((b for t, b in atoms(buf) if t == name), None)
-                    if buf is None:
-                        return None
-                return buf
-
             for typ, trak in atoms(moov):
                 if typ != b"trak":
                     continue

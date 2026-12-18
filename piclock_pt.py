@@ -18,6 +18,8 @@ import struct
 import sys
 from ctypes import wintypes as wt
 
+import piclock_convert
+
 VIDEO_EXT = (".mov", ".mp4", ".mxf", ".avi", ".mkv", ".m4v", ".mpg", ".mts", ".webm")
 IS_WIN = sys.platform.startswith("win")
 
@@ -156,28 +158,54 @@ def _videos_in(folder):
         return []
 
 
+_ready_cache = {}
+
+
+def _ready(path):
+    """Pro Tools-ready (DNxHD .mov)? Cached per file size + date."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    key = (os.path.normcase(path), st.st_size, st.st_mtime)
+    if key not in _ready_cache:
+        if len(_ready_cache) > 500:
+            _ready_cache.clear()
+        _ready_cache[key] = piclock_convert.is_pro_tools_ready(path)
+    return _ready_cache[key]
+
+
 def find_session_video():
-    """-> dict(video=..., session=..., session_name=...) or None."""
+    """-> dict(video=..., session=..., session_name=..., unconverted=[...]) or None.
+    unconverted: videos in the session's Video Files that aren't DNxHD .mov and
+    have no converted copy (<name>_PICLOCK.mov) next to them."""
     if not IS_WIN:
         return None
-    pids = _pids_by_name({"protools.exe", "avidvideoengine.exe"})
-    pt, engine = pids.get("protools.exe"), pids.get("avidvideoengine.exe")
-    if pt is None:
-        return None
-    files = _open_files([p for p in (pt, engine) if p is not None])
-
-    session = _session_dir(files.get(pt, []))
-    engine_videos = [f for f in files.get(engine, []) if f.lower().endswith(VIDEO_EXT)] if engine else []
+    if os.environ.get("PICLOCK_TEST_SESSION"):          # for testing: pretend this session is open
+        session, engine_videos = os.environ["PICLOCK_TEST_SESSION"], []
+    else:
+        pids = _pids_by_name({"protools.exe", "avidvideoengine.exe"})
+        pt, engine = pids.get("protools.exe"), pids.get("avidvideoengine.exe")
+        if pt is None:
+            return None
+        files = _open_files([p for p in (pt, engine) if p is not None])
+        session = _session_dir(files.get(pt, []))
+        engine_videos = [f for f in files.get(engine, []) if f.lower().endswith(VIDEO_EXT)] if engine else []
 
     video = None
+    unconverted = []
     if session:
+        vids = _videos_in(os.path.join(session, "Video Files"))
+        ready = [v for v in vids if _ready(v)]
+        names = {os.path.basename(v).lower() for v in vids}
+        unconverted = [v for v in vids if v not in ready
+                       and piclock_convert.output_name(v).lower() not in names]
         inside = [v for v in engine_videos if os.path.normcase(v).startswith(os.path.normcase(session) + os.sep)]
         if inside:
             video = inside[0]
-        else:
-            vids = _videos_in(os.path.join(session, "Video Files"))
-            if vids:
-                video = max(vids, key=lambda v: os.path.getmtime(v))   # several: the newest
+        elif vids:
+            # several: the newest Pro Tools-ready one, else the newest of any kind
+            video = max(ready or vids, key=lambda v: os.path.getmtime(v))
     elif engine_videos:
         video = engine_videos[0]
     if not video or not os.path.isfile(video):
@@ -185,4 +213,5 @@ def find_session_video():
     if not session:
         session = os.path.dirname(os.path.dirname(video))
     return {"video": os.path.normpath(video), "session": session,
-            "session_name": os.path.basename(session.rstrip("\\/"))}
+            "session_name": os.path.basename(session.rstrip("\\/")),
+            "unconverted": [os.path.normpath(v) for v in unconverted]}
