@@ -41,7 +41,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.4"
+VERSION = "1.4.1"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -1712,8 +1712,10 @@ class App:
             self.engine.stop()
             if self.midi:
                 self.midi.close()
-            if getattr(self, "vport", None):
-                self.vport.stop()
+            # The "PicLock MTC" port is left in place on purpose: Pro Tools only looks
+            # for MIDI ports when it starts, so removing it would cut Pro Tools off
+            # until it restarts. The next PicLock takes the same port over; Windows
+            # removes it on restart.
             if isinstance(self.player, VLCPlayer):
                 self.player.unload()
         except Exception:
