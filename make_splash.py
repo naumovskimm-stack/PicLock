@@ -6,11 +6,16 @@ Outputs per scale:
   splash_<pct>.bin  zlib( '<II' w,h + premultiplied BGRA, top-down )  -> used by the app
   splash_<pct>.png  straight RGBA                                     -> for design/preview
 """
-import struct, sys, zlib
+import os, re, struct, sys, zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-icon_dir, out_dir = sys.argv[1], sys.argv[2]
+# usage: python make_splash.py [icon_dir] [out_dir]   (defaults: assets, this folder)
+HERE = os.path.dirname(os.path.abspath(__file__))
+icon_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "assets")
+out_dir = sys.argv[2] if len(sys.argv) > 2 else HERE
+# the version pill shows piclock.py's VERSION
+VERSION = re.search(r'^VERSION = "([^"]+)"', open(os.path.join(HERE, "piclock.py"), encoding="utf-8").read(), re.M).group(1)
 F = "C:/Windows/Fonts/"
 W0, H0, R0, M0 = 760, 440, 30, 56          # panel size, corner radius, shadow margin
 SS = 4                                     # supersampling for shape edges
@@ -59,7 +64,7 @@ def render(s):
 
     # glass status pill
     pf = ImageFont.truetype(F + "seguisb.ttf", round(px(15)))
-    label = "v1.1"
+    label = "v" + VERSION
     pw = dr.textlength(label, font=pf)
     pb = (tx + px(4), px(262), tx + px(48) + pw, px(292))
     pill = Image.new("RGBA", (W, H), (0, 0, 0, 0))

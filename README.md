@@ -12,7 +12,8 @@ audio; PicLock keeps the picture locked to it in VLC.
 - 23.976 / 24 / 25 / 29.97 NDF / 29.97 DF / 30 fps.
 - Finds the session open in Pro Tools and loads its video from the session's `Video Files` folder.
 - Makes its own MIDI port, **PicLock MTC**, on Windows 11 with Windows MIDI Services, so no loopMIDI is needed.
-- Updates itself: when a new release is published here, PicLock offers it on its next start.
+- Updates itself: when a new release is published here, PicLock offers it on its next start;
+  **Check for updates** (bottom right of the main window) checks any time.
 
 ## Download
 
@@ -93,5 +94,5 @@ Double-click `build_exe.bat`. It downloads [uv](https://docs.astral.sh/uv/) if n
 
 1. Raise `VERSION` in `piclock.py` (for example `1.2`) and build.
 2. Publish a GitHub release tagged `v1.2` with `PicLock.exe` attached; the release notes are what users see.
-3. Installed copies check the latest release when they start and offer **Update**: it downloads the exe,
+3. Installed copies check the latest release when they start (or on **Check for updates**) and offer **Update**: it downloads the exe,
    verifies its SHA-256 against the release, swaps it in and restarts PicLock.

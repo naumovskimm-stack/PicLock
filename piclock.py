@@ -40,7 +40,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.1"
+VERSION = "1.2"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -879,6 +879,9 @@ class App:
         # ---- footer: text straight on the glass background ----
         self._last_card.pack_configure(pady=(self._gap, p(40) + P))  # room for the footer
         self.detail = glass.CanvasLabel(self.glass, text="", anchor="w", font=(UI, 9))
+        # bottom right: version + "Check for updates" link
+        self.upd_link = glass.CanvasLabel(self.glass, text=self._upd_link_text(), anchor="e", font=(UI, 9))
+        self.upd_link.on_click(lambda: self._update_check(manual=True), C["text"])
 
         r.minsize(700, 0)
         r.bind("<F11>", lambda e: (self.fullscreen_var.set(not self.fullscreen_var.get()),
@@ -892,6 +895,8 @@ class App:
         edge = self._mx - self.glass.pad + glass.px(6)
         y = H - glass.px(24)
         self.detail.place_at(edge, y)
+        if hasattr(self, "upd_link"):
+            self.upd_link.place_at(W - edge, y)
 
     # ---------------- dark dialog ----------------
     def _dialog(self, heading, body=None, note="", buttons=(("OK", True, True),), warn=False):
@@ -1020,17 +1025,36 @@ class App:
         self.refresh_ports()
 
     # ---------------- updates (GitHub Releases) ----------------
-    def _update_check(self):
-        if not piclock_update.can_update():
+    def _upd_link_text(self, msg="Check for updates"):
+        return "v%s  ·  %s" % (VERSION, msg)
+
+    def _upd_link_say(self, msg, revert_ms=6000):
+        """Show a short result in the link, then go back to "Check for updates"."""
+        self.upd_link.config(text=self._upd_link_text(msg))
+        if getattr(self, "_upd_link_after", None):
+            self.root.after_cancel(self._upd_link_after)
+        self._upd_link_after = self.root.after(revert_ms, lambda: self.upd_link.config(
+            text=self._upd_link_text())) if revert_ms else None
+
+    def _update_check(self, manual=False):
+        """manual: from the "Check for updates" link (always answers);
+        otherwise the quiet check at start (only speaks up for a new version)."""
+        if getattr(self, "_upd_busy", False):
             return
+        if not manual and not piclock_update.can_update():
+            return
+        self._upd_busy = True
+        self._upd_manual = manual
         self._upd_result = None
+        if manual:
+            self._upd_link_say("Checking…", revert_ms=0)
 
         def work():
             try:
-                r = piclock_update.check(VERSION)
+                r = piclock_update.check(VERSION) or "current"   # None = no newer version
             except Exception as e:
                 log("update check: %r" % e)
-                r = False
+                r = "error"
             self._upd_result = r
         threading.Thread(target=work, daemon=True, name="piclock-update").start()
         self.root.after(500, self._update_poll)
@@ -1040,12 +1064,23 @@ class App:
         if r is None:
             self.root.after(500, self._update_poll)
             return
-        if not r:
+        manual = self._upd_manual
+        if r in ("current", "error"):
+            self._upd_busy = False
+            if manual:
+                self._upd_link_say("Couldn't reach GitHub" if r == "error" else "You're up to date")
             return
-        if self.loading or self.mtc.snapshot().playing:
+        if not manual and (self.loading or self.mtc.snapshot().playing):
             self.root.after(30000, self._update_poll)     # never interrupt playback
             return
+        self._upd_busy = False
+        if manual:
+            self._upd_link_say("PicLock %s is available" % r["version"])
         log("update available: %s" % r["version"])
+        if not piclock_update.can_update():               # running from source
+            self._dialog("PicLock %s is available" % r["version"],
+                         note="Download it from:\n%s" % r["page"])
+            return
         notes = "\n".join(l.strip().lstrip("#*- ").rstrip() for l in r["notes"].splitlines() if l.strip())
         if len(notes) > 700:
             notes = notes[:700].rsplit("\n", 1)[0] + "\n…"

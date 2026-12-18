@@ -221,6 +221,21 @@ class CanvasLabel:
     def place_at(self, x, y):
         self.cv.coords(self.item, x, y)
 
+    def on_click(self, command, hover_fill):
+        """Make the label a link: hand cursor and brighter text on hover."""
+        normal = self.cv.itemcget(self.item, "fill")
+
+        def enter(_e):
+            self.cv.itemconfigure(self.item, fill=hover_fill)
+            self.cv.configure(cursor="hand2")
+
+        def leave(_e):
+            self.cv.itemconfigure(self.item, fill=normal)
+            self.cv.configure(cursor="")
+        self.cv.tag_bind(self.item, "<Enter>", enter)
+        self.cv.tag_bind(self.item, "<Leave>", leave)
+        self.cv.tag_bind(self.item, "<Button-1>", lambda e: command())
+
 
 # ------------------------------------------------------------------ pills
 _pill_cache = {}
