@@ -1,0 +1,528 @@
+"""
+PicLock - core logic (no GUI, no VLC, no MIDI imports here).
+
+  * Timecode math (23.976 / 24 / 25 / 29.97 NDF / 29.97 DF / 30)
+  * MIDI Time Code (MTC) receiver: quarter-frame + full-frame messages
+  * SyncEngine: keeps a video player locked to the incoming MTC
+
+The player is anything with the interface of `PlayerBase`, so the engine can
+be tested with a simulated player.
+"""
+
+import math
+import threading
+import time
+
+# --------------------------------------------------------------------------
+# Timecode
+# --------------------------------------------------------------------------
+
+# name -> (nominal frames per second, pulled down 1000/1001?, drop-frame?)
+RATES = {
+    "23.976": (24, True, False),
+    "24": (24, False, False),
+    "25": (25, False, False),
+    "29.97 NDF": (30, True, False),
+    "29.97 DF": (30, True, True),
+    "30": (30, False, False),
+}
+RATE_NAMES = list(RATES.keys())
+
+# MTC "rate" bits in the hours byte
+MTC_TYPE_NAMES = {0: "24", 1: "25", 2: "29.97 DF", 3: "30"}
+
+
+class TCRate:
+    def __init__(self, name):
+        nominal, pulled, drop = RATES[name]
+        self.name = name
+        self.nominal = nominal
+        self.fps = nominal * 1000.0 / 1001.0 if pulled else float(nominal)
+        self.drop = drop
+        self.frame_dur = 1.0 / self.fps
+
+    def tc_to_frames(self, h, m, s, f):
+        n = ((h * 60 + m) * 60 + s) * self.nominal + f
+        if self.drop:
+            total_min = 60 * h + m
+            n -= 2 * (total_min - total_min // 10)
+        return n
+
+    def frames_to_tc(self, n):
+        neg = n < 0
+        n = abs(int(n))
+        if self.drop:
+            per10, per1 = 17982, 1798
+            d, r = divmod(n, per10)
+            n += 18 * d + (2 * ((r - 2) // per1) if r > 1 else 0)
+        nom = self.nominal
+        return (neg, (n // (nom * 3600)) % 24, (n // (nom * 60)) % 60,
+                (n // nom) % 60, n % nom)
+
+    def tc_to_seconds(self, h, m, s, f, frac=0.0):
+        return (self.tc_to_frames(h, m, s, f) + frac) / self.fps
+
+    def seconds_to_frames(self, sec):
+        return math.floor(sec * self.fps + 1e-6)
+
+    def seconds_to_tc_string(self, sec):
+        neg, h, m, s, f = self.frames_to_tc(self.seconds_to_frames(sec))
+        sep = ";" if self.drop else ":"
+        return "%s%02d:%02d:%02d%s%02d" % ("-" if neg else "", h, m, s, sep, f)
+
+
+def parse_tc(text, rate):
+    """'01:00:00:00', '1:00:00;00', '01000000', '1.00.00.00' -> seconds."""
+    t = text.strip().replace(";", ":").replace(".", ":").replace(",", ":")
+    if ":" in t:
+        parts = t.split(":")
+    else:
+        digits = "".join(ch for ch in t if ch.isdigit())
+        if not digits:
+            raise ValueError("empty timecode")
+        digits = digits.zfill(8)[-8:]
+        parts = [digits[0:2], digits[2:4], digits[4:6], digits[6:8]]
+    if len(parts) != 4:
+        raise ValueError("timecode needs 4 parts: HH:MM:SS:FF")
+    h, m, s, f = (int(p) for p in parts)
+    if not (0 <= h < 24 and 0 <= m < 60 and 0 <= s < 60 and 0 <= f < rate.nominal):
+        raise ValueError("timecode out of range for %s fps" % rate.name)
+    return rate.tc_to_seconds(h, m, s, f)
+
+
+def normalize_fps(fps):
+    """Snap a container frame rate (e.g. 23.976, 29.97) to the exact value."""
+    if not fps or fps <= 0:
+        return 0.0
+    for exact in (24000 / 1001, 24.0, 25.0, 30000 / 1001, 30.0, 48000 / 1001,
+                  48.0, 50.0, 60000 / 1001, 60.0):
+        if abs(fps - exact) < 0.01:
+            return exact
+    return float(fps)
+
+
+def resolve_rate(setting, mtc_type, video_fps):
+    """Pick the timecode rate. 'Auto' uses the MTC type plus the video's fps
+    to tell 23.976 from 24 and 29.97 NDF from 30 (MTC can't express those)."""
+    if setting and setting != "Auto":
+        return TCRate(setting)
+
+    def near(a, b):
+        return a is not None and a > 0 and abs(a - b) < 0.02
+
+    if mtc_type is None:
+        for name in ("23.976", "24", "25", "29.97 NDF", "30"):
+            if near(video_fps, TCRate(name).fps):
+                return TCRate(name)
+        return TCRate("25")
+    if mtc_type == 0:
+        return TCRate("23.976" if near(video_fps, 23.976) else "24")
+    if mtc_type == 1:
+        return TCRate("25")
+    if mtc_type == 2:
+        return TCRate("29.97 DF")
+    return TCRate("29.97 NDF" if near(video_fps, 29.97) else "30")
+
+
+# --------------------------------------------------------------------------
+# MTC receiver
+# --------------------------------------------------------------------------
+
+class MTCSnapshot:
+    __slots__ = ("playing", "tc", "frac", "extra", "mtc_type", "version",
+                 "receiving")
+
+    def position(self, rate):
+        """Session position in seconds, or None if no timecode seen yet."""
+        if self.tc is None:
+            return None
+        return rate.tc_to_seconds(*self.tc, frac=self.frac) + self.extra
+
+
+class MTCReceiver:
+    """Feed raw MIDI messages into on_message(); read state with snapshot()."""
+
+    STOP_TIMEOUT = 0.09   # no quarter frames for this long = transport stopped
+    MAX_EXTRAPOLATE = 0.25
+    TRAILING_MAX = 0.5    # longest burst of quarter frames ignored after MMC STOP
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pieces = [0] * 8
+        self._have = 0
+        self._last_piece = -1
+        self._type = None
+        self._tc = None          # (h, m, s, f) of the anchor
+        self._frac = 0.0         # extra frames on top of the anchor
+        self._anchor_time = 0.0  # perf_counter time the anchor is valid for
+        self._last_qf = -1.0
+        self._last_msg = -1.0
+        self._version = 0
+        self._run_qf = 0         # quarter frames since the transport started
+        # MMC STOP seen: the transport has stopped even though Pro Tools still
+        # sends a few trailing quarter frames; those are ignored until a real
+        # new run starts (a gap of STOP_TIMEOUT), and the MMC LOCATE that
+        # follows the stop is taken as the exact stop position.
+        self._mmc_stopped = False
+        self._last_ignored = -1.0
+        self._stop_time = -1.0
+
+    def on_message(self, data, t=None):
+        if not data:
+            return
+        if t is None:
+            t = time.perf_counter()
+        b0 = data[0]
+        if b0 == 0xF1 and len(data) >= 2:
+            self._quarter_frame(data[1], t)
+        elif (b0 == 0xF0 and len(data) >= 10 and data[1] == 0x7F
+              and data[3] == 0x01 and data[4] == 0x01):
+            # MTC full frame: F0 7F dev 01 01 hr mn sc fr F7
+            self._locate(data[5], data[6], data[7], data[8], t)
+        elif (b0 == 0xF0 and len(data) >= 12 and data[1] == 0x7F
+              and data[3] == 0x06 and data[4] == 0x44 and data[6] == 0x01):
+            # MMC LOCATE target: F0 7F dev 06 44 06 01 hr mn sc fr sf F7
+            # Pro Tools sends this when it locates / scrubs with MMC enabled
+            # (Peripherals > Machine Control, "Machine Follows Scrub").
+            self._locate(data[7], data[8], data[9], data[10], t)
+        elif (b0 == 0xF0 and len(data) >= 6 and data[1] == 0x7F
+              and data[3] == 0x06 and data[4] in (0x01, 0x09)):
+            # MMC STOP / PAUSE: F0 7F dev 06 01 F7
+            with self._lock:
+                self._last_msg = t
+                # Only a STOP that ends a running transport counts. Pro Tools
+                # also sends STOP/PAUSE while parked (e.g. right before it
+                # starts playing); treating that as a stop made every
+                # following quarter frame look like a "trailing" one, so the
+                # video never started.
+                if (t - self._last_qf) < self.STOP_TIMEOUT:
+                    self._mmc_stopped = True
+                    self._stop_time = t
+                    self._run_qf = 0
+                    self._last_ignored = t
+
+    def _locate(self, hr, mn, sc, fr, t):
+        """A position message while stopped: jump there (no running clock)."""
+        with self._lock:
+            if not self._mmc_stopped and (t - self._last_qf) < self.STOP_TIMEOUT:
+                return  # transport is rolling: quarter frames are in charge
+            self._type = (hr >> 5) & 3
+            self._tc = (hr & 0x1F, mn & 0x3F, sc & 0x3F, fr & 0x1F)
+            self._frac = 0.0
+            self._anchor_time = t
+            self._have = 0
+            self._last_piece = -1
+            self._version += 1
+            self._last_msg = t
+
+    def _quarter_frame(self, b, t):
+        piece = (b >> 4) & 7
+        val = b & 0x0F
+        with self._lock:
+            if self._mmc_stopped:
+                # ignore trailing quarter frames after STOP, but never for more
+                # than TRAILING_MAX: a continuous stream past that is a new run
+                if (t - self._stop_time) < self.TRAILING_MAX and \
+                        t - max(self._last_qf, self._last_ignored) < self.STOP_TIMEOUT:
+                    self._last_ignored = t   # trailing quarter frame after STOP
+                    return
+                self._mmc_stopped = False    # a new run after a real gap
+            if (t - self._last_qf) >= self.STOP_TIMEOUT:
+                # transport just started: run on from the last located position
+                self._run_qf = 0
+                self._anchor_time = t
+            self._run_qf += 1
+            self._last_qf = t
+            self._last_msg = t
+
+            if piece == 0:
+                self._have = 1
+            elif piece == self._last_piece + 1:
+                self._have |= 1 << piece
+            else:
+                self._have = 0  # out of order (reverse play / dropped byte)
+            self._pieces[piece] = val
+            self._last_piece = piece
+
+            if piece == 7 and self._have == 0xFF:
+                p = self._pieces
+                f = p[0] | (p[1] << 4)
+                s = p[2] | (p[3] << 4)
+                m = p[4] | (p[5] << 4)
+                h = p[6] | ((p[7] & 1) << 4)
+                self._type = (p[7] >> 1) & 3
+                # The 8 pieces describe the frame at which piece 0 was sent;
+                # piece 7 arrives 7 quarter frames (1.75 frames) later.
+                self._tc = (h, m & 0x3F, s & 0x3F, f & 0x1F)
+                self._frac = 1.75
+                self._anchor_time = t
+                self._version += 1
+                self._have = 0
+
+    def snapshot(self, now=None):
+        if now is None:
+            now = time.perf_counter()
+        s = MTCSnapshot()
+        with self._lock:
+            s.playing = (now - self._last_qf) < self.STOP_TIMEOUT and self._run_qf >= 2
+            s.tc = self._tc
+            s.frac = self._frac
+            s.mtc_type = self._type
+            s.version = self._version
+            s.receiving = self._last_msg > 0 and (now - self._last_msg) < 2.0
+            if s.playing:
+                s.extra = now - self._anchor_time
+            elif self._last_qf > self._anchor_time:
+                # stopped after playing: we stopped just after the last quarter frame
+                s.extra = self._last_qf - self._anchor_time + 0.125 / 25.0
+            else:
+                s.extra = 0.0
+            s.extra = min(max(0.0, s.extra), self.MAX_EXTRAPOLATE)
+        return s
+
+
+# --------------------------------------------------------------------------
+# Player interface
+# --------------------------------------------------------------------------
+
+class PlayerBase:
+    def is_loaded(self): return False
+    def length(self): return 0.0          # seconds (0 = unknown)
+    def fps(self): return 0.0             # video frame rate (0 = unknown)
+    def get_time(self): return None       # seconds as reported by the player
+    def play(self): pass                  # un-pause
+    def pause(self): pass
+    def seek(self, sec): pass
+    def set_rate(self, rate): pass
+    def ended(self): return False         # reached end of file / unusable
+    def recover(self): pass               # make it seekable again (paused)
+
+
+# --------------------------------------------------------------------------
+# Sync engine
+# --------------------------------------------------------------------------
+
+class SyncEngine:
+    HARD_SEEK = 0.30        # s of error while playing -> jump instead of speed up
+    CORRECT_TIME = 0.5      # s over which a small error is removed by speed change
+    MAX_RATE_DEV = 0.12     # max speed change for small errors (12 %)
+    MAX_RATE_DEV_BIG = 0.25 # max speed change when more than 2 frames off
+    SCRUB_SEEK_GAP = 0.035  # min s between seeks while scrubbing / locating
+
+    def __init__(self, mtc, player):
+        self.mtc = mtc
+        self.player = player
+        self.lock = threading.RLock()
+        self.start_tc_text = "00:00:00:00"
+        self.offset_ms = 0.0
+        self.rate_setting = "Auto"
+        self.rate = TCRate("25")
+        self.status = {}
+        self._thread = None
+        self._running = False
+        self.reset()
+
+    # ---- control ---------------------------------------------------------
+    def reset(self):
+        with self.lock:
+            self.v_playing = False
+            self.v_rate = 1.0
+            self.shown = None           # video time shown while paused
+            self.last_seek = -1.0
+            self.settling = False
+            self.settle_start = 0.0
+            self.settle_marker = None
+            self.settle_learn = False
+            self.rep_val = None
+            self.rep_changed = 0.0
+            self.err_f = 0.0
+            self.seek_lead = 0.10       # learned: how far ahead to aim a seek while playing
+            self.last_rate_change = -1.0
+
+    def start(self):
+        if self._thread:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="sync", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    def _loop(self):
+        while self._running:
+            try:
+                with self.lock:
+                    self.step()
+            except Exception as e:  # keep running whatever happens
+                self.status = dict(self.status, state="ERROR", detail=str(e))
+            time.sleep(0.004)
+
+    def session_position(self):
+        snap = self.mtc.snapshot()
+        return snap.position(self.rate)
+
+    # ---- one iteration -----------------------------------------------------
+    def step(self, now=None):
+        if now is None:
+            now = time.perf_counter()
+        p = self.player
+        snap = self.mtc.snapshot(now)
+        loaded = p.is_loaded()
+        vfps = normalize_fps(p.fps()) if loaded else 0.0
+        self.rate = rate = resolve_rate(self.rate_setting, snap.mtc_type, vfps)
+        pos = snap.position(rate)
+
+        st = {
+            "receiving": snap.receiving,
+            "mtc_type": MTC_TYPE_NAMES.get(snap.mtc_type, "-"),
+            "rate": rate.name,
+            "session_tc": rate.seconds_to_tc_string(pos) if pos is not None else "--:--:--:--",
+            "playing": snap.playing,
+            "err_frames": None,
+            "speed": self.v_rate,
+            "state": "",
+            "lock": "",
+        }
+
+        if not loaded:
+            st["state"] = "NO VIDEO"
+            self.status = st
+            return
+        if pos is None:
+            st["state"] = "WAITING FOR MTC"
+            self.status = st
+            return
+
+        try:
+            start = parse_tc(self.start_tc_text, rate)
+        except ValueError as e:
+            start = 0.0
+            st["detail"] = "Start TC '%s' invalid at %s fps - using 00:00:00:00" % (self.start_tc_text, rate.name)
+        vfd = 1.0 / vfps if vfps > 1 else rate.frame_dur
+        target = pos - start + self.offset_ms / 1000.0
+        length = p.length()
+        last_frame = max(0.0, length - vfd) if length > 0 else float("inf")
+        in_range = 0.0 <= target <= last_frame
+        st["video_time"] = target
+
+        if p.ended():
+            p.recover()
+            self.v_playing = False
+            self.v_rate = 1.0
+            self.shown = None
+            self.settling = False
+
+        if snap.playing and in_range:
+            self._playing_step(now, target, vfd, st)
+            st["state"] = "PLAY"
+        else:
+            if self.v_playing:
+                p.pause()
+                self.v_playing = False
+                self.settling = False
+                if self.v_rate != 1.0:
+                    p.set_rate(1.0)
+                    self.v_rate = 1.0
+                self.shown = None   # force an exact re-locate to the stop frame
+            want = min(max(target, 0.0), last_frame)
+            # align to the start of a video frame (players show first frame >= time)
+            want = math.floor(want / vfd + 1e-6) * vfd
+            if self.shown is None or abs(want - self.shown) > 0.5 * vfd:
+                if now - self.last_seek >= self.SCRUB_SEEK_GAP:
+                    # aim at the middle of the frame: a frame start like
+                    # 47.041666 s must not round down into the previous frame
+                    p.seek(want + 0.5 * vfd)
+                    self.shown = want
+                    self.last_seek = now
+            if target < 0:
+                st["state"] = "BEFORE START"
+            elif target > last_frame:
+                st["state"] = "PAST END"
+            else:
+                st["state"] = "PLAY" if snap.playing else "STOP"
+            st["lock"] = "LOCKED" if self.shown is not None and abs(want - self.shown) <= 0.5 * vfd else "SYNCING"
+            st["err_frames"] = 0.0 if st["lock"] == "LOCKED" else None
+        st["speed"] = self.v_rate
+        st["seek_lead_ms"] = self.seek_lead * 1000
+        self.status = st
+
+    def _estimate(self, now):
+        v = self.player.get_time()
+        if v is None:
+            return None
+        if v != self.rep_val:
+            self.rep_val = v
+            self.rep_changed = now
+        return self.rep_val + (now - self.rep_changed) * self.v_rate
+
+    def _begin_settle(self, now, learn):
+        self.settling = True
+        self.settle_start = now
+        self.settle_marker = self.player.get_time()
+        self.settle_learn = learn
+        self.err_f = 0.0
+
+    def _playing_step(self, now, target, vfd, st):
+        p = self.player
+        if not self.v_playing:
+            # transport started: we are normally already parked on the right frame
+            if self.shown is None or abs(self.shown - target) > 2 * vfd:
+                p.seek(target + self.seek_lead)
+            p.play()
+            self.v_playing = True
+            self.shown = None
+            self.rep_val = None
+            self._estimate(now)
+            self.rep_changed = now
+            self._begin_settle(now, learn=False)
+            st["lock"] = "SYNCING"
+            return
+
+        est = self._estimate(now)
+        if est is None:
+            st["lock"] = "SYNCING"
+            return
+
+        if self.settling:
+            moved = self.player.get_time() != self.settle_marker
+            age = now - self.settle_start
+            if not ((moved and age > 0.08) or age > 0.6):
+                st["lock"] = "SYNCING"
+                return
+            self.settling = False
+            err0 = est - target
+            if self.settle_learn and abs(err0) < self.HARD_SEEK:
+                self.seek_lead = min(0.5, max(0.0, self.seek_lead - 0.7 * err0))
+            self.err_f = err0
+
+        err = est - target
+        self.err_f += 0.12 * (err - self.err_f)
+        st["err_frames"] = self.err_f / vfd
+
+        if abs(err) > self.HARD_SEEK and abs(self.err_f) > self.HARD_SEEK * 0.5:
+            if self.v_rate != 1.0:
+                p.set_rate(1.0)
+                self.v_rate = 1.0
+            p.seek(target + self.seek_lead)
+            self.last_seek = now
+            self._begin_settle(now, learn=True)
+            st["lock"] = "SYNCING"
+            return
+
+        want_rate = self.v_rate
+        if abs(self.err_f) > 0.35 * vfd:
+            lim = self.MAX_RATE_DEV_BIG if abs(self.err_f) > 2 * vfd else self.MAX_RATE_DEV
+            dev = max(-lim, min(lim, self.err_f / self.CORRECT_TIME))
+            want_rate = 1.0 - dev
+        elif abs(self.err_f) < 0.1 * vfd:
+            want_rate = 1.0
+        if want_rate != self.v_rate and (abs(want_rate - self.v_rate) > 0.01 or want_rate == 1.0):
+            if now - self.last_rate_change > 0.1:
+                p.set_rate(want_rate)
+                self.v_rate = want_rate
+                self.last_rate_change = now
+        st["lock"] = "LOCKED" if abs(self.err_f) < 1.0 * vfd else "SYNCING"

@@ -1,0 +1,46 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+echo ==============================================
+echo   PicLock - build PicLock.exe
+echo   (one time only, needs internet, ~2-4 min)
+echo ==============================================
+echo.
+
+where uv >nul 2>nul
+if not errorlevel 1 goto build
+
+echo Downloading the "uv" build helper - no system-wide Python install...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+set "PATH=%USERPROFILE%\.local\bin;%PATH%"
+where uv >nul 2>nul
+if errorlevel 1 goto nouv
+
+:build
+echo.
+echo Building... a temporary Python is downloaded into uv's cache.
+uv run --no-project --python 3.12 --with pyinstaller --with pillow --with python-vlc --with python-rtmidi ^
+  pyinstaller --noconfirm --clean PicLock.spec
+if errorlevel 1 goto failed
+
+copy /y "dist\PicLock.exe" "PicLock.exe" >nul
+rmdir /s /q build >nul 2>nul
+echo.
+echo ==============================================
+echo   DONE:  %~dp0PicLock.exe
+echo   You can copy that .exe anywhere and run it.
+echo ==============================================
+pause
+exit /b 0
+
+:nouv
+echo.
+echo Could not install uv. Check your internet connection and try again.
+pause
+exit /b 1
+
+:failed
+echo.
+echo BUILD FAILED - scroll up for the error and send it to Claude.
+pause
+exit /b 1

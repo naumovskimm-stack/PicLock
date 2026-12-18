@@ -1,0 +1,1398 @@
+"""
+PicLock
+External video player for Pro Tools (12.5+) on Windows.
+VLC (libvlc) plays the picture; Pro Tools drives it with MIDI Time Code.
+
+Needs: VLC 3.x 64-bit installed, and a MIDI port Pro Tools sends MTC to:
+PicLock creates its own ("PicLock MTC") with Windows MIDI Services, or use
+loopMIDI.
+"""
+
+import piclock_splash
+piclock_splash.show()      # glass splash first, before the heavy imports
+
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+import piclock_glass as glass
+import piclock_pt
+import piclock_vport
+import piclock_update
+
+from piclock_core import (MTCReceiver, SyncEngine, PlayerBase, TCRate, RATE_NAMES,
+                          parse_tc, normalize_fps)
+
+def splash_close(wait=False, urgent=False):
+    piclock_splash.close(wait, urgent)
+
+
+def error_box(title, msg):
+    """Error dialog that is never hidden behind the (always-on-top) splash."""
+    splash_close(wait=True, urgent=True)
+    messagebox.showerror(title, msg)
+
+
+APP = "PicLock"
+VERSION = "1.1"
+IS_WIN = sys.platform.startswith("win")
+
+_APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
+CFG_DIR = os.path.join(_APPDATA, "PicLock")
+OLD_CFG_DIR = os.path.join(_APPDATA, "PTVideoSync")   # name before v1.1
+CFG_FILE = os.path.join(CFG_DIR, "settings.json")
+LOG_FILE = os.path.join(CFG_DIR, "log.txt")
+
+
+def log(msg):
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Windows helpers
+# --------------------------------------------------------------------------
+
+def win_setup_process():
+    if not IS_WIN:
+        return
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # per-monitor DPI aware
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)           # 1 ms timer resolution
+    except Exception:
+        pass
+    try:  # ABOVE_NORMAL_PRIORITY_CLASS
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x8000)
+    except Exception:
+        pass
+
+
+def list_monitors(root):
+    """[(label, x, y, w, h, primary)]"""
+    if not IS_WIN:
+        return [("Screen 1", 0, 0, root.winfo_screenwidth(), root.winfo_screenheight(), True)]
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+
+    class MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                    ("szDevice", wintypes.WCHAR * 32)]
+
+    mons = []
+    PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                              ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+    def cb(hmon, hdc, lprc, data):
+        info = MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(MONITORINFOEXW)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcMonitor
+            mons.append((r.left, r.top, r.right - r.left, r.bottom - r.top, bool(info.dwFlags & 1)))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, PROC(cb), 0)
+    mons.sort(key=lambda m: (not m[4], m[0], m[1]))  # primary first, then left to right
+    out = []
+    for i, (x, y, w, h, prim) in enumerate(mons):
+        out.append(("Monitor %d - %dx%d%s" % (i + 1, w, h, " (main)" if prim else ""), x, y, w, h, prim))
+    return out or [("Screen 1", 0, 0, root.winfo_screenwidth(), root.winfo_screenheight(), True)]
+
+
+def win_set_noactivate(tk_window, on):
+    """Clicking the video window won't steal keyboard focus from Pro Tools."""
+    if not IS_WIN:
+        return
+    import ctypes
+    try:
+        hwnd = ctypes.windll.user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id()
+        GWL_EXSTYLE = -20
+        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        flags = 0x08000000 | 0x00000080   # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        style = (style | flags) if on else (style & ~flags)
+        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+    except Exception as e:
+        log("noactivate: %r" % e)
+
+
+# --------------------------------------------------------------------------
+# VLC player
+# --------------------------------------------------------------------------
+
+def find_vlc_dir():
+    cands = []
+    if IS_WIN:
+        try:
+            import winreg
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(root, r"Software\VideoLAN\VLC") as k:
+                        cands.append(winreg.QueryValueEx(k, "InstallDir")[0])
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+        for env in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+            if os.environ.get(env):
+                cands.append(os.path.join(os.environ[env], "VideoLAN", "VLC"))
+    for d in cands:
+        if d and os.path.isfile(os.path.join(d, "libvlc.dll")):
+            return d
+    return None
+
+
+class VLCPlayer(PlayerBase):
+    def __init__(self, gpu_decoding=False):
+        if IS_WIN:
+            d = find_vlc_dir()
+            if not d:
+                raise RuntimeError("VLC (64-bit) was not found.\n\nInstall VLC 3.x 64-bit from videolan.org and start again.")
+            os.environ["PYTHON_VLC_LIB_PATH"] = os.path.join(d, "libvlc.dll")
+            os.environ["PYTHON_VLC_MODULE_PATH"] = os.path.join(d, "plugins")
+            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            try:
+                os.add_dll_directory(d)
+            except Exception:
+                pass
+        try:
+            import vlc
+        except BaseException as e:  # python-vlc may call sys.exit on failure
+            raise RuntimeError("Could not load VLC: %r\nMake sure VLC 64-bit is installed." % e)
+        self.vlc = vlc
+        args = ["--no-audio", "--no-video-title-show", "--no-osd", "--quiet",
+                "--no-snapshot-preview", "--no-mouse-events", "--no-keyboard-events",
+                "--no-sub-autodetect-file", "--no-spu", "--file-caching=150",
+                "--no-stats", "--no-media-library", "--no-interact"]
+        args.append("--avcodec-hw=any" if gpu_decoding else "--avcodec-hw=none")
+        self.inst = vlc.Instance(args)
+        if self.inst is None:
+            raise RuntimeError("VLC failed to start (libvlc Instance is None).")
+        self.mp = self.inst.media_player_new()
+        self.mp.video_set_mouse_input(False)
+        self.mp.video_set_key_input(False)
+        self._loaded = False
+        self._len = 0.0
+        self._fps = 0.0
+        self.path = None
+
+    def set_window(self, wid):
+        if IS_WIN:
+            self.mp.set_hwnd(wid)
+        elif sys.platform == "darwin":
+            self.mp.set_nsobject(wid)
+        else:
+            self.mp.set_xwindow(wid)
+
+    def _wait_state(self, states, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.mp.get_state() in states:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def load(self, path):
+        vlc = self.vlc
+        self._loaded = False
+        self.mp.stop()
+        media = self.inst.media_new_path(path)
+        media.parse_with_options(vlc.MediaParseFlag.local, 5000)
+        end = time.time() + 6
+        while time.time() < end and media.get_parsed_status() == 0:
+            time.sleep(0.02)
+        fps, length = 0.0, max(0, media.get_duration()) / 1000.0
+        try:
+            for t in media.tracks_get() or []:
+                if t.type == vlc.TrackType.video:
+                    v = t.video.contents if hasattr(t, "video") else t.u.video.contents
+                    if v.frame_rate_den:
+                        fps = v.frame_rate_num / float(v.frame_rate_den)
+                    break
+        except Exception as e:
+            log("tracks_get: %r" % e)
+        self.mp.set_media(media)
+        self.mp.play()
+        if not self._wait_state((vlc.State.Playing,), 8):
+            raise RuntimeError("VLC could not play this file:\n%s" % path)
+        # wait for the first picture, then park on frame 0
+        end = time.time() + 3
+        while time.time() < end and self.mp.get_time() <= 0:
+            time.sleep(0.01)
+        self.mp.set_pause(1)
+        self._wait_state((vlc.State.Paused,), 2)
+        if not fps:
+            fps = self.mp.get_fps() or 0.0
+        if not length:
+            length = max(0, self.mp.get_length()) / 1000.0
+        self._fps, self._len = fps, length
+        self.mp.set_time(0)
+        self.path = path
+        self._loaded = True
+
+    def unload(self):
+        self._loaded = False
+        self.mp.stop()
+
+    # ---- PlayerBase ----
+    def is_loaded(self): return self._loaded
+    def length(self): return self._len
+    def fps(self): return self._fps
+
+    def get_time(self):
+        t = self.mp.get_time()
+        return None if t < 0 else t / 1000.0
+
+    def play(self): self.mp.set_pause(0)
+    def pause(self): self.mp.set_pause(1)
+    def seek(self, sec): self.mp.set_time(max(0, int(round(sec * 1000.0))))
+    def set_rate(self, rate): self.mp.set_rate(rate)
+
+    def ended(self):
+        S = self.vlc.State
+        return self._loaded and self.mp.get_state() in (S.Ended, S.Error, S.Stopped)
+
+    def recover(self):
+        S = self.vlc.State
+        self.mp.stop()
+        self.mp.play()
+        self._wait_state((S.Playing,), 3)
+        self.mp.set_pause(1)
+        self._wait_state((S.Paused,), 1)
+
+
+# --------------------------------------------------------------------------
+# MIDI input
+# --------------------------------------------------------------------------
+
+class MidiInput:
+    def __init__(self, mtc):
+        import rtmidi
+        self.rtmidi = rtmidi
+        self.mtc = mtc
+        self.port = None
+        self.name = None
+
+    def ports(self):
+        m = self.rtmidi.MidiIn()
+        try:
+            return m.get_ports()
+        finally:
+            m.delete()
+
+    def open(self, name):
+        self.close()
+        if not name:
+            return
+        m = self.rtmidi.MidiIn()
+        names = m.get_ports()
+        if name not in names:
+            m.delete()
+            raise RuntimeError("MIDI port not found: %s" % name)
+        m.ignore_types(sysex=False, timing=False, active_sense=True)
+        m.set_callback(self._cb)
+        m.open_port(names.index(name))
+        self.port, self.name = m, name
+
+    def _cb(self, event, data=None):
+        self.mtc.on_message(event[0], time.perf_counter())
+
+    def close(self):
+        if self.port is not None:
+            try:
+                self.port.close_port()
+                self.port.delete()
+            except Exception:
+                pass
+        self.port, self.name = None, None
+
+
+# --------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------
+
+DEFAULTS = {
+    "midi_port": "",
+    "rate": "Auto",
+    "offset_ms": 0.0,
+    "monitor": -1,
+    "fullscreen": True,
+    "status_bar": True,
+    "gpu_decoding": False,
+    "last_video": "",
+    "start_tc_default": "01:00:00:00",
+    "start_tc_by_file": {},
+    "window_geom": "",
+}
+
+
+def migrate_old_settings():
+    """First start of PicLock: bring over the settings saved by PT Video Sync."""
+    old = os.path.join(OLD_CFG_DIR, "settings.json")
+    if os.path.exists(CFG_FILE) or not os.path.isfile(old):
+        return
+    try:
+        import shutil
+        os.makedirs(CFG_DIR, exist_ok=True)
+        shutil.copy2(old, CFG_FILE)
+        log("settings copied from %s" % old)
+    except OSError as e:
+        log("settings migration: %r" % e)
+
+
+def load_settings():
+    migrate_old_settings()
+    s = dict(DEFAULTS)
+    try:
+        with open(CFG_FILE, "r", encoding="utf-8") as f:
+            s.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def save_settings(s):
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        tmp = CFG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(s, f, indent=2)
+        os.replace(tmp, CFG_FILE)
+    except OSError as e:
+        log("save settings: %r" % e)
+
+
+# --------------------------------------------------------------------------
+# GUI  (dark theme)
+# --------------------------------------------------------------------------
+
+C = {
+    "bg": "#0D0F12", "card": "#141C2A", "border": "#262A31", "bar": "#0D0F12",
+    "field": "#0F1115", "fieldbd": "#343943", "btn": "#262A31", "btnhov": "#2E333B",
+    "btnpress": "#1F2329", "text": "#E6E8EB", "text2": "#C9CED6", "muted": "#8B93A1",
+    "bright": "#F4F6F8", "accent": "#2563EB", "accenthov": "#1D4ED8", "focus": "#4C9AFF",
+    "green": "#3DDC84", "greenbg": "#16301F", "amber": "#FFB300", "amberbg": "#33290F",
+    "blue": "#64B5F6", "bluebg": "#14283A", "grey": "#C9CED6", "greybg": "#262A31",
+    "red": "#FF6B6B", "redbg": "#3A1A1C", "disabled": "#5A616B",
+}
+UI = "Segoe UI"
+MONO = "Consolas"
+
+# state / lock -> (text colour, pill background)
+PILL = {
+    "LOCKED": ("green", "greenbg"), "SYNCING": ("amber", "amberbg"),
+    "BEFORE START": ("blue", "bluebg"), "PAST END": ("blue", "bluebg"),
+    "ERROR": ("red", "redbg"),
+}
+
+
+def win_dark_titlebar(win):
+    """Dark Windows title bar (Windows 10 2004+ / 11)."""
+    if not IS_WIN:
+        return
+    import ctypes
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        dwm = ctypes.windll.dwmapi
+        on = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new / pre-20H1)
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), 4) == 0:
+                break
+
+        def colorref(h):
+            r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+            return ctypes.c_uint(r | (g << 8) | (b << 16))
+        # Windows 11 only (ignored on 10): rounded corners, title bar in the
+        # glass background colour, subtle border
+        dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(2)), 4)        # corners: round
+        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(colorref(C["bg"])), 4)      # caption colour
+        dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(colorref("#2A303A")), 4)    # border colour
+        dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(colorref(C["text2"])), 4)   # title text
+    except Exception as e:
+        log("dark titlebar: %r" % e)
+
+
+def setup_theme(root):
+    root.configure(bg=C["bg"])
+    s = ttk.Style(root)
+    s.theme_use("clam")
+    base = (UI, 10)
+    s.configure(".", background=C["bg"], foreground=C["text"], fieldbackground=C["field"],
+                bordercolor=C["fieldbd"], lightcolor=C["field"], darkcolor=C["field"],
+                troughcolor=C["bg"], focuscolor=C["focus"], selectbackground=C["accent"],
+                selectforeground="white", insertcolor=C["bright"], font=base, relief="flat")
+    s.configure("TFrame", background=C["bg"])
+    s.configure("Card.TFrame", background=C["card"])
+    s.configure("TLabel", background=C["bg"], foreground=C["text2"])
+    s.configure("Card.TLabel", background=C["card"], foreground=C["text2"])
+    s.configure("Bright.Card.TLabel", background=C["card"], foreground=C["bright"])
+    s.configure("Muted.Card.TLabel", background=C["card"], foreground=C["muted"], font=(UI, 9))
+    s.configure("Error.Card.TLabel", background=C["card"], foreground=C["red"], font=(UI, 9))
+    s.configure("Muted.TLabel", background=C["bg"], foreground=C["muted"], font=(UI, 9))
+    s.configure("Section.Card.TLabel", background=C["card"], foreground=C["muted"], font=(UI, 8, "bold"))
+
+    for name, bg, hov, press, fg, bd in (
+            ("TButton", C["btn"], C["btnhov"], C["btnpress"], C["text"], C["fieldbd"]),
+            ("Accent.TButton", C["accent"], C["accenthov"], C["accenthov"], "white", C["accent"])):
+        s.configure(name, background=bg, foreground=fg, bordercolor=bd, lightcolor=bg,
+                    darkcolor=bg, padding=(12, 5), focusthickness=1, focuscolor=C["focus"])
+        s.map(name,
+              background=[("disabled", C["card"]), ("pressed", press), ("active", hov)],
+              lightcolor=[("disabled", C["card"]), ("pressed", press), ("active", hov)],
+              darkcolor=[("disabled", C["card"]), ("pressed", press), ("active", hov)],
+              foreground=[("disabled", C["disabled"])],
+              bordercolor=[("disabled", C["border"]), ("focus", C["focus"])])
+    s.configure("Accent.TButton", font=(UI, 10, "bold"))
+
+    field = dict(fieldbackground=C["field"], foreground=C["bright"], bordercolor=C["fieldbd"],
+                 lightcolor=C["field"], darkcolor=C["field"], insertcolor=C["bright"],
+                 arrowcolor=C["text2"], background=C["btn"], padding=(8, 5))
+    fmap = dict(bordercolor=[("focus", C["focus"])], lightcolor=[("focus", C["field"])],
+                fieldbackground=[("readonly", C["field"]), ("disabled", C["card"])],
+                foreground=[("disabled", C["disabled"]), ("readonly", C["text"])],
+                selectbackground=[("readonly", C["field"])],
+                selectforeground=[("readonly", C["text"])],
+                background=[("active", C["btnhov"]), ("pressed", C["btnpress"])],
+                arrowcolor=[("disabled", C["disabled"])])
+    for name in ("TEntry", "TCombobox", "TSpinbox"):
+        s.configure(name, **field)
+        s.map(name, **fmap)
+    root.option_add("*TCombobox*Listbox.background", C["field"])
+    root.option_add("*TCombobox*Listbox.foreground", C["text"])
+    root.option_add("*TCombobox*Listbox.selectBackground", C["accent"])
+    root.option_add("*TCombobox*Listbox.selectForeground", "white")
+    root.option_add("*TCombobox*Listbox.font", base)
+    root.option_add("*TCombobox*Listbox.borderWidth", 0)
+
+    glass.init(root, dict(C, _ui=UI))
+    glass.setup_theme(s)
+
+    s.configure("Card.TCheckbutton", background=C["card"], foreground=C["text2"],
+                indicatorbackground=C["field"], indicatorforeground="white",
+                upperbordercolor=C["fieldbd"], lowerbordercolor=C["fieldbd"],
+                indicatormargin=(0, 0, 8, 0), focuscolor=C["card"], padding=(0, 2))
+    s.map("Card.TCheckbutton",
+          background=[("active", C["card"])],
+          foreground=[("active", C["bright"])],
+          indicatorbackground=[("selected", C["accent"]), ("active", C["btnhov"])],
+          upperbordercolor=[("selected", C["accent"])],
+          lowerbordercolor=[("selected", C["accent"])])
+
+
+def card(parent):
+    """A glass card: its rounded panel is drawn by the window's glass.Backdrop."""
+    return tk.Frame(parent, bg=C["card"], highlightthickness=0, bd=0)
+
+
+def pill(parent, parent_bg):
+    return glass.pill_label(parent, parent_bg)
+
+
+def set_pill(lbl, text, key):
+    fg, bg = PILL.get(key, ("grey", "greybg"))
+    glass.set_pill(lbl, text, C[fg], C[bg])
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_settings()
+        self.mtc = MTCReceiver()
+        self.player = None
+        self.midi = None
+        self.loading = False
+        self._lock_shown = False
+        self._update_status = ""      # shown in the footer while an update downloads
+        self._restart_path = None     # set when an update is installed
+
+        root.title("%s %s" % (APP, VERSION))
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+
+        self._build_video_window()
+        self._build_controls()
+        win_dark_titlebar(root)
+
+        # VLC
+        try:
+            self.player = VLCPlayer(gpu_decoding=self.cfg.get("gpu_decoding", False))
+            self.video_win.update_idletasks()
+            self.player.set_window(self.video_frame.winfo_id())
+        except Exception as e:
+            log(traceback.format_exc())
+            error_box(APP, str(e))
+            self.player = PlayerBase()
+
+        self.engine = SyncEngine(self.mtc, self.player)
+        self.engine.rate_setting = self.cfg["rate"]
+        self.engine.offset_ms = float(self.cfg["offset_ms"])
+        self.engine.start_tc_text = self.cfg.get("start_tc_default", "00:00:00:00")
+        self.engine.start()
+
+        # MIDI
+        try:
+            self.midi = MidiInput(self.mtc)
+        except Exception as e:
+            log(traceback.format_exc())
+            error_box(APP, "MIDI could not be initialised:\n%r" % e)
+        self.refresh_ports(auto_open=True)
+
+        # PicLock's own MIDI port (Windows MIDI Services), made in the background
+        self.vport = piclock_vport.VirtualPort(resource_path("Windows.Devices.Midi2.dll"), log=log)
+        # (the worker only stores its result; Tk is touched from this thread only)
+        self._vport_result = None
+        self.vport.start(lambda st, msg: setattr(self, "_vport_result", (st, msg)))
+        self.root.after(100, self._vport_poll)
+
+        # Video: take it from the session open in Pro Tools; if there is none,
+        # reopen the last video. Pro Tools is checked again every few seconds
+        # (only while it is stopped), so opening or switching a session later
+        # loads that session's video too.
+        self._current_video = None
+        self._pt_seen = None          # last video found in Pro Tools
+        self._pt_scanning = False
+        self._pt_first = True
+        self._load_from_pt = None      # first scan: started by main() once the window is up
+
+        self._tick()
+
+    # ---------------- video window ----------------
+    def _build_video_window(self):
+        w = self.video_win = tk.Toplevel(self.root, bg="black")
+        w.withdraw()    # shown by apply_video_placement once placed (no default-size flash)
+        self._video_fs = False   # is the window fullscreen right now
+        w.title("%s - Video" % APP)
+        w.protocol("WM_DELETE_WINDOW", self.toggle_video_window)
+        self.video_frame = tk.Frame(w, bg="black")
+        self.video_frame.pack(side="top", fill="both", expand=True)
+
+        bar = self.status_bar = tk.Frame(w, bg=C["bar"], height=36)
+        bar.pack_propagate(False)
+        tk.Frame(bar, bg="#2A303A", height=1).pack(side="top", fill="x")
+        self.sb_state = pill(bar, C["bar"])
+        self.sb_state.pack(side="left", padx=(14, 12))
+        self.sb_tc = tk.Label(bar, text="--:--:--:--", fg=C["bright"], bg=C["bar"],
+                              font=(MONO, 14, "bold"))
+        self.sb_tc.pack(side="left")
+        self.sb_info = tk.Label(bar, text="", fg=C["muted"], bg=C["bar"], anchor="e", font=(UI, 9))
+        self.sb_info.pack(side="right", padx=14)
+        if self.cfg.get("status_bar", True):
+            bar.pack(side="bottom", fill="x", before=self.video_frame)
+        w.geometry("960x580")
+        # right-click menu on the picture (VLC ignores the mouse, so the
+        # click reaches these Tk widgets)
+        for wid in (w, self.video_frame, bar, self.sb_state, self.sb_tc, self.sb_info):
+            wid.bind("<Button-3>", self._video_menu)
+
+    def _video_menu(self, event):
+        m = tk.Menu(self.root, tearoff=0, bg=C["card"], fg=C["text"], activebackground=C["accent"],
+                    activeforeground="white", selectcolor=C["green"], bd=0, relief="flat",
+                    font=(UI, 10))
+        size = tk.StringVar(value="full" if self.fullscreen_var.get() else "half")
+        m.add_radiobutton(label="Fullscreen", variable=size, value="full",
+                          command=lambda: self.set_video_size("full"))
+        m.add_radiobutton(label="Half size", variable=size, value="half",
+                          command=lambda: self.set_video_size("half"))
+        m.add_separator()
+        m.add_checkbutton(label="Status bar", variable=self.statusbar_var, command=self.toggle_status_bar)
+        if len(self.monitors) > 1:
+            mons = tk.Menu(m, tearoff=0, bg=C["card"], fg=C["text"], activebackground=C["accent"],
+                           activeforeground="white", selectcolor=C["green"], font=(UI, 10))
+            cur = tk.IntVar(value=self.mon_combo.current())
+            for i, mon in enumerate(self.monitors):
+                mons.add_radiobutton(label=mon[0], variable=cur, value=i,
+                                     command=lambda i=i: (self.mon_combo.current(i), self.apply_video_placement()))
+            m.add_cascade(label="Screen", menu=mons)
+        m.add_separator()
+        m.add_command(label="Hide video window", command=self.toggle_video_window)
+        self._menu_vars = (size,)   # keep the variable alive while the menu is open
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def set_video_size(self, mode):
+        self.fullscreen_var.set(mode == "full")
+        self.apply_video_placement()
+
+    def _remember_video_geom(self):
+        """Keep the windowed video window's position/size (and maximised
+        state), so hiding and showing it brings it back exactly as it was."""
+        w = self.video_win
+        try:
+            st = w.state()
+            if st not in ("normal", "zoomed") or self._video_fs:
+                return
+            zoomed = st == "zoomed"
+            if zoomed:
+                w.state("normal")              # remember the un-maximised size
+                w.update_idletasks()
+            self.cfg["video_geom"] = {"geom": w.geometry(), "zoomed": zoomed}
+        except tk.TclError:
+            pass
+
+    def _saved_video_geom(self):
+        """The remembered geometry if it's still on one of the screens."""
+        g = self.cfg.get("video_geom") or {}
+        try:
+            size, x, y = g["geom"].replace("+-", "+~").split("+")
+            ww, hh = (int(v) for v in size.split("x"))
+            x, y = int(x.replace("~", "-")), int(y.replace("~", "-"))
+        except (KeyError, ValueError, AttributeError):
+            return None
+        cx, cy = x + ww // 2, y + min(hh // 2, 40)     # centre / title-bar area
+        for _, mx, my, mw, mh, _ in self.monitors:
+            if mx <= cx < mx + mw and my <= cy < my + mh:
+                return g
+        return None
+
+    def _video_monitor(self):
+        """Index of the screen the (visible) video window is mostly on."""
+        w = self.video_win
+        try:
+            cx = w.winfo_rootx() + w.winfo_width() // 2
+            cy = w.winfo_rooty() + w.winfo_height() // 2
+        except tk.TclError:
+            return None
+        for i, (_, mx, my, mw, mh, _) in enumerate(self.monitors):
+            if mx <= cx < mx + mw and my <= cy < my + mh:
+                return i
+        return None
+
+    def apply_video_placement(self, restore=False):
+        mons = self.monitors
+        w = self.video_win
+        fs = self.fullscreen_var.get()
+        if fs and not self._video_fs and w.state() in ("normal", "zoomed"):
+            # going fullscreen: on the screen the window is on now, and
+            # remember the window so leaving fullscreen puts it back
+            i = self._video_monitor()
+            self._remember_video_geom()
+            if i is not None:
+                self.mon_combo.current(i)
+        elif not fs and self._video_fs:
+            restore = True      # leaving fullscreen: back to where it was
+        idx = self.mon_combo.current()
+        if idx < 0 or idx >= len(mons):
+            return
+        _, x, y, mw, mh, _ = mons[idx]
+        saved = self._saved_video_geom() if (restore and not fs) else None
+        if w.state() == "zoomed":
+            w.state("normal")       # un-maximise first, or the new size/position won't stick
+        w.withdraw()
+        w.overrideredirect(fs)
+        if saved:
+            w.geometry(saved["geom"])
+            w.attributes("-topmost", False)
+        elif fs:
+            w.geometry("%dx%d+%d+%d" % (mw, mh, x, y))
+            w.attributes("-topmost", True)
+        else:
+            ww, hh = mw // 2, mh // 2   # "Half size": half the screen, centred
+            w.geometry("%dx%d+%d+%d" % (ww, hh, x + (mw - ww) // 2, y + (mh - hh) // 2))
+            w.attributes("-topmost", False)
+        w.deiconify()
+        if saved and saved.get("zoomed"):
+            w.state("zoomed")
+        w.update_idletasks()
+        if not fs:
+            win_dark_titlebar(w)
+        win_set_noactivate(w, fs)
+        if fs:
+            w.lift()
+        self._video_fs = fs
+        self.cfg["monitor"] = idx
+        self.cfg["fullscreen"] = fs
+        self.root.after(50, self.root.focus_force)
+
+    def toggle_video_window(self):
+        if self.video_win.state() == "withdrawn":
+            self.apply_video_placement(restore=True)
+        else:
+            self._remember_video_geom()
+            self.video_win.withdraw()
+
+    def toggle_status_bar(self):
+        on = self.statusbar_var.get()
+        if on:
+            self.status_bar.pack(side="bottom", fill="x", before=self.video_frame)
+        else:
+            self.status_bar.pack_forget()
+        self.cfg["status_bar"] = on
+
+    # ---------------- control window ----------------
+    def _row(self, grid, row, label, for_widget=None):
+        ttk.Label(grid, text=label, style="Card.TLabel").grid(row=row, column=0, sticky="w",
+                                                             padx=(0, 12), pady=5)
+        f = ttk.Frame(grid, style="Card.TFrame")
+        f.grid(row=row, column=1, sticky="ew", pady=5)
+        return f
+
+    def _card(self, parent, title):
+        c = card(parent)
+        c.pack(fill="x", padx=self._mx, pady=(self._gap, 0))
+        self.glass.add(c)
+        self._last_card = c
+        p = glass.px
+        inner = ttk.Frame(c, style="Card.TFrame", padding=(p(8), p(4), p(8), p(4)))
+        inner.pack(fill="x")
+        ttk.Label(inner, text=title, style="Section.Card.TLabel").pack(anchor="w", pady=(0, 4))
+        grid = ttk.Frame(inner, style="Card.TFrame")
+        grid.pack(fill="x")
+        grid.columnconfigure(0, minsize=150)
+        grid.columnconfigure(1, weight=1)
+        return grid
+
+    def _build_controls(self):
+        r = self.root
+        p = glass.px
+        self.glass = glass.Backdrop(r, on_layout=self._place_footer)
+        P = self.glass.pad
+        self._mx = p(20) + P                 # side margin to the card frames
+        self._gap = p(14) + 2 * P            # space between card frames
+        outer = r
+
+        # ---- header: big timecode + status ----
+        head = card(outer)
+        head.pack(fill="x", padx=self._mx, pady=(p(16) + P, 0))
+        self.glass.add(head)
+        hin = tk.Frame(head, bg=C["card"], padx=p(8), pady=p(6))
+        hin.pack(fill="x")
+        left = tk.Frame(hin, bg=C["card"])
+        left.pack(side="left")
+        self.big_tc = tk.Label(left, text="--:--:--:--", font=(MONO, 30, "bold"),
+                               fg=C["bright"], bg=C["card"])
+        self.big_tc.pack(anchor="w")
+        pills = tk.Frame(left, bg=C["card"])
+        pills.pack(anchor="w", pady=(8, 0))
+        self.state_pill = pill(pills, C["card"])
+        self.state_pill.pack(side="left")
+        self.lock_pill = pill(pills, C["card"])
+        right = tk.Frame(hin, bg=C["card"])
+        right.pack(side="right", anchor="n")
+        self.mtc_led = tk.Label(right, text="● no MTC", fg=C["muted"], bg=C["card"],
+                                font=(UI, 10, "bold"))
+        self.mtc_led.pack(anchor="e")
+        self.stats = tk.Label(right, text="", fg=C["muted"], bg=C["card"], font=(UI, 9))
+        self.stats.pack(anchor="e", pady=(4, 0))
+
+        # ---- timecode card ----
+        g = self._card(outer, "TIMECODE")
+        f = self._row(g, 0, "MTC input (MIDI)")
+        self.port_var = tk.StringVar()
+        self.port_combo = ttk.Combobox(f, textvariable=self.port_var, state="readonly", width=30)
+        self.port_combo.pack(side="left", fill="x", expand=True)
+        self.port_combo.bind("<<ComboboxSelected>>", lambda e: self.open_port(self.port_var.get()))
+        ttk.Button(f, text="Refresh", command=self.refresh_ports).pack(side="left", padx=(8, 0))
+
+        f = self._row(g, 1, "Video starts at TC")
+        self.start_var = tk.StringVar(value=self.cfg.get("start_tc_default", "01:00:00:00"))
+        e = ttk.Entry(f, textvariable=self.start_var, width=12, font=(MONO, 10))
+        e.pack(side="left")
+        e.bind("<Return>", lambda ev: self.apply_start_tc())
+        e.bind("<KP_Enter>", lambda ev: self.apply_start_tc())
+        e.bind("<Escape>", lambda ev: self.revert_start_tc())
+        # Leaving the field does NOT apply a half-typed value: only Enter does.
+        e.bind("<FocusOut>", lambda ev: self.revert_start_tc())
+        ttk.Button(f, text="Use current PT position",
+                   command=self.start_from_mtc).pack(side="left", padx=(8, 0))
+        self.start_err = ttk.Label(f, text="Enter to apply", style="Muted.Card.TLabel")
+        self.start_err.pack(side="left", padx=(10, 0))
+
+        f = self._row(g, 2, "Timecode rate")
+        self.rate_var = tk.StringVar(value=self.cfg.get("rate", "Auto"))
+        rc = ttk.Combobox(f, textvariable=self.rate_var, state="readonly", width=10,
+                          values=["Auto"] + RATE_NAMES)
+        rc.pack(side="left")
+        rc.bind("<<ComboboxSelected>>", lambda ev: self.apply_rate())
+        self.rate_info = ttk.Label(f, text="", style="Muted.Card.TLabel")
+        self.rate_info.pack(side="left", padx=(10, 0))
+
+        f = self._row(g, 3, "Picture offset (ms)")
+        self.offset_var = tk.StringVar(value="%g" % float(self.cfg.get("offset_ms", 0)))
+        sp = ttk.Spinbox(f, from_=-2000, to=2000, increment=5, width=7, font=(MONO, 10),
+                         textvariable=self.offset_var, command=self.apply_offset)
+        sp.pack(side="left")
+        sp.bind("<Return>", lambda ev: self.apply_offset())
+        sp.bind("<FocusOut>", lambda ev: self.apply_offset())
+        ttk.Button(f, text="−1 frame", command=lambda: self.nudge(-1)).pack(side="left", padx=(8, 0))
+        ttk.Button(f, text="+1 frame", command=lambda: self.nudge(1)).pack(side="left", padx=(6, 0))
+        ttk.Button(f, text="Reset", command=lambda: self.set_offset(0)).pack(side="left", padx=(6, 0))
+        ttk.Label(f, text="+ = picture earlier", style="Muted.Card.TLabel").pack(side="left", padx=(10, 0))
+
+        # ---- video card ----
+        g = self._card(outer, "VIDEO")
+        f = self._row(g, 0, "Video file")
+        names = ttk.Frame(f, style="Card.TFrame")
+        names.pack(side="left", fill="x", expand=True)
+        self.file_label = ttk.Label(names, text="(none)", style="Bright.Card.TLabel")
+        self.file_label.pack(anchor="w")
+        self.vinfo = ttk.Label(names, text="", style="Muted.Card.TLabel")
+        self.vinfo.pack(anchor="w")
+        self.open_btn = ttk.Button(f, text="Open video…", style="Accent.TButton",
+                                   command=self.choose_video)
+        self.open_btn.pack(side="right")
+
+        f = self._row(g, 1, "Video screen")
+        self.monitors = list_monitors(self.root)
+        self.mon_combo = ttk.Combobox(f, state="readonly", width=30,
+                                      values=[m[0] for m in self.monitors])
+        mi = self.cfg.get("monitor", -1)
+        if not (0 <= mi < len(self.monitors)):
+            mi = next((i for i, m in enumerate(self.monitors) if not m[5]), 0)
+        self.mon_combo.current(mi)
+        self.mon_combo.pack(side="left", fill="x", expand=True)
+        self.mon_combo.bind("<<ComboboxSelected>>", lambda e: self.apply_video_placement())
+        ttk.Button(f, text="Show / hide video", command=self.toggle_video_window).pack(side="left", padx=(8, 0))
+
+        f = ttk.Frame(g, style="Card.TFrame")
+        f.grid(row=2, column=1, sticky="w", pady=(4, 2))
+        self.fullscreen_var = tk.BooleanVar(value=self.cfg.get("fullscreen", True))
+        ttk.Checkbutton(f, text="Fullscreen (off = half size)", variable=self.fullscreen_var, style="Card.TCheckbutton",
+                        command=self.apply_video_placement).pack(side="left")
+        self.statusbar_var = tk.BooleanVar(value=self.cfg.get("status_bar", True))
+        ttk.Checkbutton(f, text="Status bar under picture", variable=self.statusbar_var,
+                        style="Card.TCheckbutton",
+                        command=self.toggle_status_bar).pack(side="left", padx=(18, 0))
+        self.gpu_var = tk.BooleanVar(value=self.cfg.get("gpu_decoding", False))
+        ttk.Checkbutton(f, text="GPU decoding (restart)", variable=self.gpu_var, style="Card.TCheckbutton",
+                        command=lambda: self.cfg.__setitem__("gpu_decoding", self.gpu_var.get())
+                        ).pack(side="left", padx=(18, 0))
+
+        # ---- footer: text straight on the glass background ----
+        self._last_card.pack_configure(pady=(self._gap, p(40) + P))  # room for the footer
+        self.detail = glass.CanvasLabel(self.glass, text="", anchor="w", font=(UI, 9))
+
+        r.minsize(700, 0)
+        r.bind("<F11>", lambda e: (self.fullscreen_var.set(not self.fullscreen_var.get()),
+                                   self.apply_video_placement()))
+        # the video window stays hidden at startup: it appears when a video is
+        # opened, or with "Show / hide video"
+
+    def _place_footer(self, W, H):
+        if not hasattr(self, "detail"):
+            return
+        edge = self._mx - self.glass.pad + glass.px(6)
+        y = H - glass.px(24)
+        self.detail.place_at(edge, y)
+
+    # ---------------- dark dialog ----------------
+    def _dialog(self, heading, body=None, note="", buttons=(("OK", True, True),), warn=False):
+        """Small dark modal dialog. buttons: (text, value, is_default). Returns value."""
+        d = tk.Toplevel(self.root, bg=C["bg"])
+        d.withdraw()
+        d.title(APP)
+        d.transient(self.root)
+        d.resizable(False, False)
+        result = {"v": next((v for _, v, dflt in buttons if dflt), None)}
+
+        p = glass.px
+        d._glass = glass.Backdrop(d)
+        P = d._glass.pad
+        panel = card(d)
+        panel.pack(fill="both", expand=True, padx=p(16) + P, pady=p(16) + P)
+        d._glass.add(panel)
+        top = tk.Frame(panel, bg=C["card"], padx=p(10), pady=p(8))
+        top.pack(fill="both")
+        if warn:
+            cv = tk.Canvas(top, width=30, height=28, bg=C["card"], highlightthickness=0)
+            cv.create_polygon(15, 3, 28, 26, 2, 26, outline=C["amber"], fill="", width=2, joinstyle="round")
+            cv.create_line(15, 11, 15, 18, fill=C["amber"], width=2)
+            cv.create_line(15, 21, 15, 23, fill=C["amber"], width=2)
+            cv.pack(side="left", anchor="n", padx=(0, 14))
+        col = tk.Frame(top, bg=C["card"])
+        col.pack(side="left", fill="both")
+        tk.Label(col, text=heading, bg=C["card"], fg=C["bright"], font=(UI, 11, "bold"),
+                 justify="left").pack(anchor="w")
+        if body:
+            body(col)
+        if note:
+            tk.Label(col, text=note, bg=C["card"], fg=C["text2"], font=(UI, 10), justify="left",
+                     wraplength=360).pack(anchor="w", pady=(10, 0))
+
+        bf = tk.Frame(panel, bg=C["card"], padx=p(10))
+        bf.pack(fill="x", pady=(p(4), p(8)))
+        default_btn = None
+
+        def close(v):
+            result["v"] = v
+            d.grab_release()
+            d.destroy()
+
+        for text, value, dflt in reversed(buttons):
+            b = ttk.Button(bf, text=text, style="Accent.TButton" if dflt else "TButton",
+                           command=lambda v=value: close(v))
+            b.pack(side="right", padx=(8, 0))
+            if dflt:
+                default_btn = b
+        cancel_v = result["v"]
+        d.bind("<Return>", lambda e: (d.focus_get().invoke() if isinstance(d.focus_get(), ttk.Button)
+                                      else close(cancel_v)))
+        d.bind("<Escape>", lambda e: close(cancel_v))
+        d.protocol("WM_DELETE_WINDOW", lambda: close(cancel_v))
+
+        d.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - d.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - d.winfo_reqheight()) // 3
+        d.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        d.deiconify()
+        win_dark_titlebar(d)
+        d.grab_set()
+        if default_btn:
+            default_btn.focus_set()
+        self.root.wait_window(d)
+        return result["v"]
+
+    # ---------------- actions ----------------
+    def refresh_ports(self, auto_open=False):
+        if not self.midi:
+            return
+        try:
+            ports = self.midi.ports()
+        except Exception as e:
+            ports = []
+            log("ports: %r" % e)
+        self.port_combo["values"] = ports
+        want = self.cfg.get("midi_port", "")
+        pick = None
+        fallback = False     # the saved port isn't there (yet): don't save this choice
+        if want in ports:
+            pick = want
+        else:
+            base = want.rsplit(" ", 1)[0] if want else ""
+            pick = next((p for p in ports if base and p.startswith(base)), None)
+            fallback = pick is None and bool(want)
+            if pick is None:
+                pick = next((p for p in ports if p.startswith(piclock_vport.PORT_NAME)), None)
+            if pick is None:
+                pick = next((p for p in ports if "loopmidi" in p.lower()), None)
+        if pick:
+            self.port_var.set(pick)
+            if auto_open or (self.midi.name != pick):
+                self.open_port(pick, save=not fallback)
+        elif not ports:
+            self.port_var.set("")
+            self.detail.config(text="No MIDI inputs found. Install Windows MIDI Services Transports or loopMIDI.")
+
+    def open_port(self, name, save=True):
+        try:
+            self.midi.open(name)
+            if save:
+                self.cfg["midi_port"] = name
+                save_settings(self.cfg)
+        except Exception as e:
+            log(traceback.format_exc())
+            error_box(APP, "Could not open MIDI port '%s':\n%s" % (name, e))
+
+    def _vport_poll(self):
+        if self._vport_result is None:
+            self.root.after(100, self._vport_poll)
+        else:
+            self._vport_ready(*self._vport_result)
+
+    def _vport_ready(self, status, msg):
+        log("MIDI port: %s - %s" % (status, msg))
+        if status == "unavailable":
+            return
+        # The first time PicLock has its own port, switch to it; after that the
+        # user's choice in the dropdown is kept.
+        if not self.cfg.get("vport_adopted"):
+            self.cfg["vport_adopted"] = True
+            self.cfg["midi_port"] = piclock_vport.PORT_NAME
+            save_settings(self.cfg)
+        self.refresh_ports()
+
+    # ---------------- updates (GitHub Releases) ----------------
+    def _update_check(self):
+        if not piclock_update.can_update():
+            return
+        self._upd_result = None
+
+        def work():
+            try:
+                r = piclock_update.check(VERSION)
+            except Exception as e:
+                log("update check: %r" % e)
+                r = False
+            self._upd_result = r
+        threading.Thread(target=work, daemon=True, name="piclock-update").start()
+        self.root.after(500, self._update_poll)
+
+    def _update_poll(self):
+        r = self._upd_result
+        if r is None:
+            self.root.after(500, self._update_poll)
+            return
+        if not r:
+            return
+        if self.loading or self.mtc.snapshot().playing:
+            self.root.after(30000, self._update_poll)     # never interrupt playback
+            return
+        log("update available: %s" % r["version"])
+        notes = "\n".join(l.strip().lstrip("#*- ").rstrip() for l in r["notes"].splitlines() if l.strip())
+        if len(notes) > 700:
+            notes = notes[:700].rsplit("\n", 1)[0] + "\n…"
+        ok = self._dialog("PicLock %s is available" % r["version"],
+                          note=("You have %s. Update now? PicLock restarts when it's done.\n\n%s"
+                                % (VERSION, notes)).strip(),
+                          buttons=(("Later", False, False), ("Update", True, True)))
+        if ok:
+            self._update_download(r)
+
+    def _update_download(self, info):
+        self._upd_done = None
+        self._update_status = "Downloading PicLock %s…" % info["version"]
+
+        def progress(f):
+            self._update_status = "Downloading PicLock %s…  %d %%" % (info["version"], f * 100)
+
+        def work():
+            try:
+                self._upd_done = ("ok", piclock_update.download(info, progress))
+            except Exception as e:
+                log("update download: %r" % e)
+                self._upd_done = ("error", str(e))
+        threading.Thread(target=work, daemon=True, name="piclock-update-dl").start()
+        self.root.after(200, self._update_wait, info)
+
+    def _update_wait(self, info):
+        if self._upd_done is None:
+            self.root.after(200, self._update_wait, info)
+            return
+        kind, val = self._upd_done
+        self._update_status = ""
+        if kind == "ok":
+            try:
+                self._restart_path = piclock_update.install(val)
+                log("updated to %s, restarting" % info["version"])
+                self.quit()
+                return
+            except Exception as e:
+                log(traceback.format_exc())
+                val = str(e)
+        self._dialog("Update didn't work", warn=True,
+                     note="%s\n\nYou can download it from:\n%s" % (val, info["page"]))
+
+    # ---------------- Pro Tools session video ----------------
+    PT_SCAN_EVERY_MS = 8000
+
+    def _pt_scan(self):
+        if self._pt_scanning:
+            return
+        if not self._pt_first and (self.loading or self.mtc.snapshot().playing):
+            self.root.after(self.PT_SCAN_EVERY_MS, self._pt_scan)   # never scan while rolling
+            return
+        self._pt_scanning = True
+
+        def work():
+            try:
+                r = piclock_pt.find_session_video()
+            except Exception:
+                log(traceback.format_exc())
+                r = None
+            self.root.after(0, lambda: self._pt_result(r))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pt_result(self, r):
+        self._pt_scanning = False
+        first, self._pt_first = self._pt_first, False
+        can_load = isinstance(self.player, VLCPlayer) and not self.loading
+        if r and r["video"] != self._pt_seen and can_load:
+            self._pt_seen = r["video"]
+            log("Pro Tools session %s -> %s" % (r["session"], r["video"]))
+            same = self._current_video and os.path.normcase(self._current_video) == os.path.normcase(r["video"])
+            if not same:
+                self.load_video(r["video"], from_pt=r["session_name"])
+        elif first and not r and can_load:
+            last = self.cfg.get("last_video")
+            if last and os.path.isfile(last):
+                self.load_video(last)
+        self.root.after(self.PT_SCAN_EVERY_MS, self._pt_scan)
+
+    def choose_video(self):
+        path = filedialog.askopenfilename(
+            title="Open video",
+            filetypes=[("Video", "*.mov *.mp4 *.mxf *.avi *.mkv *.m4v *.mpg *.mts *.webm"), ("All files", "*.*")])
+        if path:
+            if self.video_win.state() == "withdrawn":
+                self.apply_video_placement(restore=True)
+            self.load_video(path)
+
+    def load_video(self, path, from_pt=None):
+        if self.loading or not isinstance(self.player, VLCPlayer):
+            return
+        self._load_from_pt = from_pt
+        self.loading = True
+        self.open_btn.state(["disabled"])
+        self.file_label.config(text="Loading %s …" % os.path.basename(path))
+        self.vinfo.config(text="")
+        path = os.path.normpath(path)
+        tc = self.cfg["start_tc_by_file"].get(path)
+        if tc:
+            self.start_var.set(tc)
+
+        def work():
+            err = None
+            try:
+                with self.engine.lock:
+                    self.player.load(path)
+                    self.engine.reset()
+            except Exception as e:
+                log(traceback.format_exc())
+                err = str(e)
+            self.root.after(0, lambda: self._loaded(path, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _loaded(self, path, err):
+        self.loading = False
+        self.open_btn.state(["!disabled"])
+        if err:
+            self.file_label.config(text="(none)")
+            error_box(APP, err)
+            return
+        self._current_video = path
+        self.file_label.config(text=os.path.basename(path))
+        fps = normalize_fps(self.player.fps())
+        L = self.player.length()
+        info = "%s fps  ·  %d:%02d" % (("%.3f" % fps).rstrip("0").rstrip("."), L // 60, L % 60)
+        if self._load_from_pt:
+            info += "  ·  from Pro Tools session %s" % self._load_from_pt
+        self.vinfo.config(text=info)
+        self.cfg["last_video"] = path
+        self.apply_start_tc()
+        save_settings(self.cfg)
+
+    def _start_msg(self, text, error=False):
+        self.start_err.config(text=text, style="Error.Card.TLabel" if error else "Muted.Card.TLabel")
+
+    def apply_start_tc(self):
+        txt = self.start_var.get().strip()
+        try:
+            parse_tc(txt, self.engine.rate)
+        except ValueError as e:
+            try:   # rate may not be detected yet - accept anything valid at 30
+                parse_tc(txt, TCRate("30"))
+            except ValueError:
+                self._start_msg(str(e), error=True)
+                return
+        self._start_msg("Enter to apply")
+        if txt != self.engine.start_tc_text:
+            log("start TC: %s -> %s" % (self.engine.start_tc_text, txt))
+        self.engine.start_tc_text = txt
+        self.cfg["start_tc_default"] = txt
+        if self.player and self.player.is_loaded() and getattr(self.player, "path", None):
+            self.cfg["start_tc_by_file"][self.player.path] = txt
+        save_settings(self.cfg)
+
+    def start_from_mtc(self):
+        pos = self.engine.session_position()
+        if pos is None:
+            self._dialog("No timecode received yet",
+                         note="Park Pro Tools on the first frame of the video (press play and stop "
+                              "once so timecode is sent), then click this again.")
+            return
+        new = self.engine.rate.seconds_to_tc_string(pos)
+        cur = self.engine.start_tc_text
+        if new == cur:
+            return
+
+        def body(col):
+            g = tk.Frame(col, bg=C["card"])
+            g.pack(anchor="w", pady=(10, 0))
+            for r, (k, v, fg) in enumerate((("Current", cur, C["text"]), ("New", new, C["amber"]))):
+                tk.Label(g, text=k, bg=C["card"], fg=C["muted"], font=(MONO, 10)).grid(
+                    row=r, column=0, sticky="w", padx=(0, 16))
+                tk.Label(g, text=v, bg=C["card"], fg=fg, font=(MONO, 10)).grid(row=r, column=1, sticky="w")
+            tk.Label(g, text="(Pro Tools now)", bg=C["card"], fg=C["muted"], font=(UI, 9)).grid(
+                row=1, column=2, sticky="w", padx=(8, 0))
+
+        ok = self._dialog("Change where the video starts?", body=body, warn=True,
+                          note="Only do this if Pro Tools is parked on the first frame of the video.",
+                          buttons=(("Change start TC", True, False), ("Keep current", False, True)))
+        if not ok:
+            return
+        self.start_var.set(new)
+        self.apply_start_tc()
+
+    def revert_start_tc(self):
+        """Throw away an edit that wasn't confirmed with Enter."""
+        cur = self.engine.start_tc_text
+        if self.start_var.get().strip() != cur:
+            self.start_var.set(cur)
+            self._start_msg("Not applied – type it and press Enter", error=True)
+
+    def apply_rate(self):
+        self.engine.rate_setting = self.rate_var.get()
+        self.cfg["rate"] = self.rate_var.get()
+        save_settings(self.cfg)
+
+    def set_offset(self, ms):
+        self.offset_var.set("%g" % round(ms, 2))
+        self.apply_offset()
+
+    def apply_offset(self):
+        try:
+            ms = float(self.offset_var.get().replace(",", "."))
+        except ValueError:
+            return
+        self.engine.offset_ms = ms
+        self.cfg["offset_ms"] = ms
+        save_settings(self.cfg)
+
+    def nudge(self, frames):
+        fps = normalize_fps(self.player.fps()) if self.player.is_loaded() else self.engine.rate.fps
+        try:
+            cur = float(self.offset_var.get().replace(",", "."))
+        except ValueError:
+            cur = 0.0
+        self.set_offset(cur + frames * 1000.0 / (fps or 25.0))
+
+    # ---------------- periodic UI update ----------------
+    def _tick(self):
+        st = dict(self.engine.status)
+        receiving = st.get("receiving")
+        led = "● MTC %s" % st.get("mtc_type", "") if receiving else "● no MTC"
+        if self.mtc_led.cget("text") != led:
+            self.mtc_led.config(text=led, fg=C["green"] if receiving else C["muted"])
+        tc = st.get("session_tc", "--:--:--:--")
+        state = st.get("state", "")
+        lock = st.get("lock", "")
+        show_lock = bool(lock) and state in ("PLAY", "STOP")
+
+        self.big_tc.config(text=tc)
+        set_pill(self.state_pill, state or "—", state)
+        if show_lock:
+            set_pill(self.lock_pill, "● " + lock, lock)
+            if not self._lock_shown:
+                self.lock_pill.pack(side="left", padx=(8, 0))
+                self._lock_shown = True
+        elif self._lock_shown:
+            self.lock_pill.pack_forget()
+            self._lock_shown = False
+        self.rate_info.config(text="using %s fps" % st.get("rate", "-"))
+
+        err = st.get("err_frames")
+        err_txt = "%+.1f fr" % err if err is not None else "–"
+        try:
+            off = float(self.offset_var.get())
+        except ValueError:
+            off = 0.0
+        self.stats.config(text="Sync %s  ·  Speed %.3f×" % (err_txt, st.get("speed", 1.0)))
+        name = os.path.basename(getattr(self.player, "path", "") or "")
+        self.sb_tc.config(text=tc)
+        sb_key = lock if show_lock else state
+        set_pill(self.sb_state, "● " + (sb_key or "—"), sb_key)
+        self.sb_info.config(text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
+                                 (name, st.get("rate", "-"), off, err_txt))
+        self.detail.config(text=self._update_status or
+                           "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
+        self.root.after(50, self._tick)
+
+    def quit(self):
+        try:
+            self.cfg["window_geom"] = self.root.geometry()
+            self._remember_video_geom()
+            save_settings(self.cfg)
+            self.engine.stop()
+            if self.midi:
+                self.midi.close()
+            if getattr(self, "vport", None):
+                self.vport.stop()
+            if isinstance(self.player, VLCPlayer):
+                self.player.unload()
+        except Exception:
+            log(traceback.format_exc())
+        self.root.destroy()
+
+
+def center_on_screen(win):
+    """Centre a (not yet shown) window in the primary screen's work area."""
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    left, top, right, bottom = 0, 0, win.winfo_screenwidth(), win.winfo_screenheight()
+    if IS_WIN:
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):   # SPI_GETWORKAREA
+            left, top, right, bottom = r.left, r.top, r.right, r.bottom
+    title_bar = 31 if IS_WIN else 0
+    x = left + (right - left - w) // 2
+    y = top + (bottom - top - h - title_bar) // 2
+    win.geometry("+%d+%d" % (max(left, x), max(top, y)))
+
+
+def resource_path(name):
+    """A file bundled into the .exe (or next to the script)."""
+    return os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), name)
+
+
+def main():
+    piclock_update.cleanup()      # remove the previous exe left by an update
+    win_setup_process()
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        # app icon for the title bar / taskbar (bundled into the .exe)
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        ico = os.path.join(base, "PicLock.ico")
+        if IS_WIN and os.path.exists(ico):
+            root.iconbitmap(default=ico)   # default= applies to every window
+    except tk.TclError as e:
+        log("icon: %r" % e)
+    try:
+        setup_theme(root)
+    except tk.TclError as e:
+        log("theme: %r" % e)
+    try:
+        app = App(root)
+    except Exception:
+        log(traceback.format_exc())
+        error_box(APP, traceback.format_exc())
+        raise
+    # Draw the main window completely while it is still invisible (behind the
+    # splash), so it appears in one go with no blank frame.
+    center_on_screen(root)
+    try:
+        root.attributes("-alpha", 0.0)
+    except tk.TclError:
+        pass
+    root.deiconify()
+    win_dark_titlebar(root)
+    root.update()
+    app.glass.render()
+    root.update()
+    splash_close(wait=True)  # splash closes, then the finished main window shows
+    try:
+        root.attributes("-alpha", 1.0)
+    except tk.TclError:
+        pass
+    # look for the Pro Tools session once the window is up
+    root.after(500, app._pt_scan)
+    root.after(4000, app._update_check)     # then look for a newer PicLock on GitHub
+    root.mainloop()
+    if app._restart_path:
+        piclock_update.restart(app._restart_path)
+
+
+if __name__ == "__main__":
+    main()
