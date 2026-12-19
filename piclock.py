@@ -41,7 +41,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -1545,6 +1545,7 @@ class App:
                 with self.engine.lock:
                     self.player.load(path)
                     self.engine.reset()
+                self.engine.wake()
             except Exception as e:
                 log(traceback.format_exc())
                 err = str(e)
@@ -1594,6 +1595,7 @@ class App:
         if txt != self.engine.start_tc_text:
             log("start TC: %s -> %s" % (self.engine.start_tc_text, txt))
         self.engine.start_tc_text = txt
+        self.engine.wake()
         self.cfg["start_tc_default"] = txt
         if self.player and self.player.is_loaded() and getattr(self.player, "path", None):
             self.cfg["start_tc_by_file"][self.player.path] = txt
@@ -1638,6 +1640,7 @@ class App:
 
     def apply_rate(self):
         self.engine.rate_setting = self.rate_var.get()
+        self.engine.wake()
         self.cfg["rate"] = self.rate_var.get()
         save_settings(self.cfg)
 
@@ -1651,6 +1654,7 @@ class App:
         except ValueError:
             return
         self.engine.offset_ms = ms
+        self.engine.wake()
         self.cfg["offset_ms"] = ms
         save_settings(self.cfg)
 
@@ -1663,28 +1667,44 @@ class App:
         self.set_offset(cur + frames * 1000.0 / (fps or 25.0))
 
     # ---------------- periodic UI update ----------------
+    def _show(self, widget, **kw):
+        """widget.config(**kw), but only when something changed: redrawing a
+        label 20 times a second with the same text costs CPU for nothing."""
+        key = id(widget)
+        if self._shown.get(key) != kw:
+            self._shown[key] = kw
+            widget.config(**kw)
+
+    def _show_pill(self, lbl, text, key):
+        k = ("pill", id(lbl))
+        if self._shown.get(k) != (text, key):
+            self._shown[k] = (text, key)
+            set_pill(lbl, text, key)
+
     def _tick(self):
-        st = dict(self.engine.status)
+        if not hasattr(self, "_shown"):
+            self._shown = {}
+        self.root.after(50, self._tick)
+        st = self.engine.status
         receiving = st.get("receiving")
         led = "● MTC %s" % st.get("mtc_type", "") if receiving else "● no MTC"
-        if self.mtc_led.cget("text") != led:
-            self.mtc_led.config(text=led, fg=C["green"] if receiving else C["muted"])
+        self._show(self.mtc_led, text=led, fg=C["green"] if receiving else C["muted"])
         tc = st.get("session_tc", "--:--:--:--")
         state = st.get("state", "")
         lock = st.get("lock", "")
         show_lock = bool(lock) and state in ("PLAY", "STOP")
 
-        self.big_tc.config(text=tc)
-        set_pill(self.state_pill, state or "—", state)
+        self._show(self.big_tc, text=tc)
+        self._show_pill(self.state_pill, state or "—", state)
         if show_lock:
-            set_pill(self.lock_pill, "● " + lock, lock)
+            self._show_pill(self.lock_pill, "● " + lock, lock)
             if not self._lock_shown:
                 self.lock_pill.pack(side="left", padx=(8, 0))
                 self._lock_shown = True
         elif self._lock_shown:
             self.lock_pill.pack_forget()
             self._lock_shown = False
-        self.rate_info.config(text="using %s fps" % st.get("rate", "-"))
+        self._show(self.rate_info, text="using %s fps" % st.get("rate", "-"))
 
         err = st.get("err_frames")
         err_txt = "%+.1f fr" % err if err is not None else "–"
@@ -1692,16 +1712,15 @@ class App:
             off = float(self.offset_var.get())
         except ValueError:
             off = 0.0
-        self.stats.config(text="Sync %s  ·  Speed %.3f×" % (err_txt, st.get("speed", 1.0)))
+        self._show(self.stats, text="Sync %s  ·  Speed %.3f×" % (err_txt, st.get("speed", 1.0)))
         name = os.path.basename(getattr(self.player, "path", "") or "")
-        self.sb_tc.config(text=tc)
+        self._show(self.sb_tc, text=tc)
         sb_key = lock if show_lock else state
-        set_pill(self.sb_state, "● " + (sb_key or "—"), sb_key)
-        self.sb_info.config(text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
+        self._show_pill(self.sb_state, "● " + (sb_key or "—"), sb_key)
+        self._show(self.sb_info, text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
                                  (name, st.get("rate", "-"), off, err_txt))
-        self.detail.config(text=self._update_status or
-                           "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
-        self.root.after(50, self._tick)
+        self._show(self.detail, text=self._update_status or
+                   "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
 
     def quit(self):
         if self._conv_cancel:

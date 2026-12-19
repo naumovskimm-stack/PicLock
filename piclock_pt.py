@@ -28,6 +28,9 @@ if IS_WIN:
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _ntdll.NtQuerySystemInformation.argtypes = [wt.ULONG, ctypes.c_void_p, wt.ULONG, ctypes.POINTER(wt.ULONG)]
     _ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+    _ntdll.NtQueryInformationProcess.argtypes = [wt.HANDLE, wt.ULONG, ctypes.c_void_p, wt.ULONG,
+                                                 ctypes.POINTER(wt.ULONG)]
+    _ntdll.NtQueryInformationProcess.restype = ctypes.c_long
     _k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
     _k32.OpenProcess.restype = wt.HANDLE
     _k32.GetCurrentProcess.restype = wt.HANDLE
@@ -83,6 +86,46 @@ def _system_handles():
 
 
 _ENTRY = struct.Struct("<QQQIHHII")                            # SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX (x64)
+_PENTRY = struct.Struct("<QQQIIII")                            # PROCESS_HANDLE_TABLE_ENTRY_INFO (x64)
+
+
+def _process_handles(hp):
+    """[(handle value, object type index)] of one process, asked of that
+    process alone (Windows 8+): far cheaper than reading the handle table of
+    the whole system. None if Windows won't tell."""
+    size = 256 << 10
+    for _ in range(8):
+        buf = ctypes.create_string_buffer(size)
+        need = wt.ULONG()
+        st = _ntdll.NtQueryInformationProcess(hp, 51, buf, size, ctypes.byref(need)) & 0xFFFFFFFF
+        if st == 0:
+            n = struct.unpack_from("<Q", buf, 0)[0]
+            return [(e[0], e[4]) for e in _PENTRY.iter_unpack(memoryview(buf)[16:16 + _PENTRY.size * n])]
+        if st != 0xC0000004:                                  # STATUS_INFO_LENGTH_MISMATCH
+            return None
+        size = max(size * 2, need.value + (64 << 10))
+    return None
+
+
+_file_type = None
+
+
+def _file_type_index():
+    """The object type number Windows gives file handles (it differs between
+    Windows versions): found once, by looking at a file PicLock opens itself."""
+    global _file_type
+    if _file_type is None:
+        me = _k32.GetCurrentProcess()
+        with open(sys.executable, "rb") as f:
+            import msvcrt
+            mine = msvcrt.get_osfhandle(f.fileno())
+            for hv, typ in _process_handles(me) or ():
+                if hv == mine:
+                    _file_type = typ
+                    break
+        if _file_type is None:
+            _file_type = -1                                   # unknown: check every handle
+    return _file_type
 
 
 def _open_files(pids):
@@ -90,18 +133,32 @@ def _open_files(pids):
     result = {p: [] for p in pids}
     if not pids:
         return result
-    buf = _system_handles()
-    if buf is None:
-        return result
-    n = struct.unpack_from("<Q", buf, 0)[0]
+    ftype = _file_type_index()
     mine = {}
+    rest = []
     for pid in pids:
-        mine[pid] = []
-    view = memoryview(buf)[16:16 + _ENTRY.size * n]
-    for _obj, pid, hval, _acc, _bt, _typ, _attr, _res in _ENTRY.iter_unpack(view):
-        if pid in mine:
-            mine[pid].append(hval)
-    del view, buf
+        hp = _k32.OpenProcess(0x0440, False, pid)              # PROCESS_DUP_HANDLE | QUERY_INFORMATION
+        hs = None
+        if hp:
+            try:
+                hs = _process_handles(hp)
+            finally:
+                _k32.CloseHandle(hp)
+        if hs is None:
+            rest.append(pid)
+        else:
+            mine[pid] = [hv for hv, typ in hs if ftype < 0 or typ == ftype]
+    if rest:                                                  # old way: the whole system's table
+        buf = _system_handles()
+        if buf is not None:
+            n = struct.unpack_from("<Q", buf, 0)[0]
+            for pid in rest:
+                mine[pid] = []
+            view = memoryview(buf)[16:16 + _ENTRY.size * n]
+            for _obj, pid, hval, _acc, _bt, _typ, _attr, _res in _ENTRY.iter_unpack(view):
+                if pid in mine and pid in rest and (ftype < 0 or _typ == ftype):
+                    mine[pid].append(hval)
+            del view, buf
     me = _k32.GetCurrentProcess()
     path = ctypes.create_unicode_buffer(1024)
     for pid, handles in mine.items():

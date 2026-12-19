@@ -33,7 +33,17 @@ MTC_TYPE_NAMES = {0: "24", 1: "25", 2: "29.97 DF", 3: "30"}
 
 
 class TCRate:
-    def __init__(self, name):
+    _cache = {}
+
+    def __new__(cls, name):
+        # rates never change: one shared object per rate (the sync loop asks 250 times a second)
+        r = cls._cache.get(name)
+        if r is None:
+            r = cls._cache[name] = super().__new__(cls)
+            r._init(name)
+        return r
+
+    def _init(self, name):
         nominal, pulled, drop = RATES[name]
         self.name = name
         self.nominal = nominal
@@ -166,12 +176,15 @@ class MTCReceiver:
         self._mmc_stopped = False
         self._last_ignored = -1.0
         self._stop_time = -1.0
+        # set on every MIDI message: wakes the sync loop at once when it rests
+        self.activity = threading.Event()
 
     def on_message(self, data, t=None):
         if not data:
             return
         if t is None:
             t = time.perf_counter()
+        self.activity.set()
         b0 = data[0]
         if b0 == 0xF1 and len(data) >= 2:
             self._quarter_frame(data[1], t)
@@ -320,6 +333,9 @@ class SyncEngine:
         self.status = {}
         self._thread = None
         self._running = False
+        self._idle = False
+        self._start_key = None      # (start TC text, rate) -> parsed seconds, parsed once
+        self._start_val = None
         self.reset()
 
     # ---- control ---------------------------------------------------------
@@ -346,8 +362,13 @@ class SyncEngine:
         self._thread = threading.Thread(target=self._loop, name="sync", daemon=True)
         self._thread.start()
 
+    def wake(self):
+        """Run the next step now (after a setting changed)."""
+        self.mtc.activity.set()
+
     def stop(self):
         self._running = False
+        self.wake()
         if self._thread:
             self._thread.join(timeout=1.0)
             self._thread = None
@@ -359,7 +380,14 @@ class SyncEngine:
                     self.step()
             except Exception as e:  # keep running whatever happens
                 self.status = dict(self.status, state="ERROR", detail=str(e))
-            time.sleep(0.004)
+            if self._idle:
+                # Nothing to do (no video, no MTC, or parked on the right frame):
+                # rest until a MIDI message or a setting change wakes it, and
+                # look again at least 20 times a second.
+                self.mtc.activity.wait(0.05)
+                self.mtc.activity.clear()
+            else:
+                time.sleep(0.004)
 
     def session_position(self):
         snap = self.mtc.snapshot()
@@ -388,6 +416,7 @@ class SyncEngine:
             "lock": "",
         }
 
+        self._idle = True
         if not loaded:
             st["state"] = "NO VIDEO"
             self.status = st
@@ -396,12 +425,19 @@ class SyncEngine:
             st["state"] = "WAITING FOR MTC"
             self.status = st
             return
+        self._idle = False
 
-        try:
-            start = parse_tc(self.start_tc_text, rate)
-        except ValueError as e:
-            start = 0.0
-            st["detail"] = "Start TC '%s' invalid at %s fps - using 00:00:00:00" % (self.start_tc_text, rate.name)
+        key = (self.start_tc_text, rate.name)
+        if key != self._start_key:
+            try:
+                self._start_val = (parse_tc(self.start_tc_text, rate), None)
+            except ValueError:
+                self._start_val = (0.0, "Start TC '%s' invalid at %s fps - using 00:00:00:00"
+                                   % (self.start_tc_text, rate.name))
+            self._start_key = key
+        start, bad = self._start_val
+        if bad:
+            st["detail"] = bad
         vfd = 1.0 / vfps if vfps > 1 else rate.frame_dur
         target = pos - start + self.offset_ms / 1000.0
         length = p.length()
@@ -448,6 +484,8 @@ class SyncEngine:
             st["err_frames"] = 0.0 if st["lock"] == "LOCKED" else None
         st["speed"] = self.v_rate
         st["seek_lead_ms"] = self.seek_lead * 1000
+        # parked on the right frame with the transport stopped: rest until something changes
+        self._idle = (not snap.playing and not self.v_playing and st.get("lock") == "LOCKED")
         self.status = st
 
     def _estimate(self, now):
