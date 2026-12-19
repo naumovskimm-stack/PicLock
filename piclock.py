@@ -41,7 +41,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -219,16 +219,9 @@ class VLCPlayer(PlayerBase):
         end = time.time() + 6
         while time.time() < end and media.get_parsed_status() == 0:
             time.sleep(0.02)
+        # frame rate: from VLC once it plays (python-vlc's tracks_get doesn't match
+        # VLC 3's track structure and reads invalid memory, so it's not used)
         fps, length = 0.0, max(0, media.get_duration()) / 1000.0
-        try:
-            for t in media.tracks_get() or []:
-                if t.type == vlc.TrackType.video:
-                    v = t.video.contents if hasattr(t, "video") else t.u.video.contents
-                    if v.frame_rate_den:
-                        fps = v.frame_rate_num / float(v.frame_rate_den)
-                    break
-        except Exception as e:
-            log("tracks_get: %r" % e)
         self.mp.set_media(media)
         self.mp.play()
         if not self._wait_state((vlc.State.Playing,), 8):
@@ -1067,7 +1060,10 @@ class App:
     def _update_check(self, manual=False):
         """manual: from the "Check for updates" link (always answers);
         otherwise the quiet check at start (only speaks up for a new version)."""
-        if getattr(self, "_upd_busy", False):
+        if getattr(self, "_upd_busy", False):     # a check, prompt or download is already going
+            if manual and getattr(self, "_upd_waiting", False):
+                self._upd_manual = True               # was waiting for playback to stop: ask now
+                self._upd_waiting = False
             return
         if not manual and not piclock_update.can_update():
             return
@@ -1098,16 +1094,18 @@ class App:
             if manual:
                 self._upd_link_say("Couldn't reach GitHub" if r == "error" else "You're up to date")
             return
-        if not manual and (self.loading or self.mtc.snapshot().playing):
+        if not self._upd_manual and (self.loading or self.mtc.snapshot().playing):
+            self._upd_waiting = True
             self.root.after(30000, self._update_poll)     # never interrupt playback
             return
-        self._upd_busy = False
+        self._upd_waiting = False
         if manual:
             self._upd_link_say("PicLock %s is available" % r["version"])
         log("update available: %s" % r["version"])
         if not piclock_update.can_update():               # running from source
             self._dialog("PicLock %s is available" % r["version"],
                          note="Download it from:\n%s" % r["page"])
+            self._upd_busy = False
             return
         notes = "\n".join(l.strip().lstrip("#*- ").rstrip() for l in r["notes"].splitlines() if l.strip())
         if len(notes) > 700:
@@ -1117,7 +1115,9 @@ class App:
                                 % (VERSION, notes)).strip(),
                           buttons=(("Later", False, False), ("Update", True, True)))
         if ok:
-            self._update_download(r)
+            self._update_download(r)                      # _upd_busy stays on until it's done
+        else:
+            self._upd_busy = False
 
     def _update_download(self, info):
         self._upd_done = None
@@ -1150,6 +1150,7 @@ class App:
             except Exception as e:
                 log(traceback.format_exc())
                 val = str(e)
+        self._upd_busy = False
         self._dialog("Update didn't work", warn=True,
                      note="%s\n\nYou can download it from:\n%s" % (val, info["page"]))
 
