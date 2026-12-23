@@ -41,7 +41,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -535,6 +535,8 @@ class App:
         self._conv_state = {}         # remembered choices of the convert pop-up
         self._conv_sizes = {}         # session video -> size at the last scan (still copying?)
         self._offering = False        # a "new video in the session" pop-up is open
+        self._auto_done = set()       # Video Files folders already checked for a new MP4 this run
+        self._auto_busy = False       # that check, or the MP4 it queued, is still waiting
 
         root.title("%s %s" % (APP, VERSION))
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -1192,8 +1194,103 @@ class App:
             if last and os.path.isfile(last):
                 self.load_video(last)
         self.root.after(self.PT_SCAN_EVERY_MS, self._pt_scan)
-        if r and r.get("unconverted"):
+        self._auto_check(r)
+        if r and r.get("unconverted") and not self._auto_busy:
             self.root.after(0, lambda: self._offer_session_convert(r))
+
+    # Every time PicLock opens: if the newest video in Video Files is an MP4, convert it.
+    def _auto_folder(self, r):
+        """Video Files of the open Pro Tools session, else the one the last video came from."""
+        if r:
+            d = os.path.join(r["session"], "Video Files")
+        else:
+            d = os.path.dirname(self.cfg.get("last_video") or "")
+            if os.path.basename(d).lower() != "video files":
+                return None
+        return d if os.path.isdir(d) else None
+
+    @staticmethod
+    def _file_key(path, st):
+        return "%s|%d|%d" % (os.path.normcase(path), st.st_size, int(st.st_mtime))
+
+    def _auto_check(self, r):
+        """Look at a Video Files folder once per run, in the background."""
+        folder = None if self._auto_busy or self._conv_cancel else self._auto_folder(r)
+        if not folder or os.path.normcase(folder) in self._auto_done:
+            return
+        self._auto_busy = True
+        skip = set(self.cfg.get("convert_declined", []))
+
+        def work():
+            try:
+                res = self._auto_find(folder, skip)
+            except Exception:
+                log(traceback.format_exc())
+                res = "done"
+            self.root.after(0, lambda: self._auto_found(folder, res))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _auto_find(self, folder, skip):
+        """(ffmpeg, src, info) to convert, "wait" (still being copied) or "done" (nothing to do)."""
+        src = piclock_pt.newest_video(folder)
+        if not src or not src.lower().endswith(".mp4"):
+            return "done"
+        if os.path.exists(os.path.join(folder, piclock_convert.output_name(src))):
+            return "done"                             # converted before
+        st = os.stat(src)
+        if self._file_key(src, st) in skip:
+            return "done"                             # said "Not now", cancelled or failed before
+        time.sleep(2)
+        now = os.stat(src)
+        if not now.st_size or (now.st_size, now.st_mtime) != (st.st_size, st.st_mtime) \
+                or piclock_pt.being_written(src):
+            return "wait"
+        ff = piclock_convert.find_ffmpeg()
+        if not ff:
+            return "done"                             # the pop-up offers to get ffmpeg
+        return ff[0], src, piclock_convert.probe(ff[1], src)
+
+    def _auto_found(self, folder, res):
+        if isinstance(res, tuple):
+            log("newest video is an MP4, queued for converting: %s" % res[1])
+            self._auto_start(folder, *res)
+            return
+        self._auto_busy = False
+        if res == "done":
+            self._auto_done.add(os.path.normcase(folder))
+
+    def _auto_start(self, folder, ffmpeg, src, info):
+        """Start the queued MP4 as soon as nothing else is going on."""
+        if self._conv_cancel or self._offering or self.loading or self.mtc.snapshot().playing:
+            self._update_status = "Waiting to convert %s" % os.path.basename(src)
+            self.root.after(1000, self._auto_start, folder, ffmpeg, src, info)
+            return
+        self._auto_busy = False
+        self._auto_done.add(os.path.normcase(folder))
+        self._update_status = ""
+        dst = os.path.join(folder, piclock_convert.output_name(src))
+        if os.path.exists(dst) or not os.path.isfile(src):
+            return
+        # the same choices the pop-up starts with
+        rate = info["rate"] or piclock_convert.nearest_rate(info["fps"])
+        nominal = piclock_convert.RATE[info["rate"]][3] if info["rate"] and info["timecode"] else None
+        try:
+            tc = piclock_convert.tc_for_rate(info["timecode"] or self.start_var.get().strip() or "01:00:00:00",
+                                             rate, nominal)
+        except ValueError:
+            tc = None
+        self._convert_start(ffmpeg, src, info, {"rate": rate, "tc": tc, "burn": False, "dst": dst, "auto": src})
+
+    def _auto_decline(self, src):
+        """Cancelled or failed: don't start this file by itself again."""
+        try:
+            key = self._file_key(src, os.stat(src))
+        except OSError:
+            return
+        declined = self.cfg.setdefault("convert_declined", [])
+        declined.append(key)
+        del declined[:-200]
+        save_settings(self.cfg)
 
     def _offer_session_convert(self, r):
         """A video that isn't DNxHD was put in the session's Video Files: offer to convert it."""
@@ -1201,11 +1298,13 @@ class App:
             return
         declined = self.cfg.setdefault("convert_declined", [])
         for src in r["unconverted"]:
+            if src.lower().endswith(".mov"):
+                continue                      # a .mov is left alone (Convert video... still can)
             try:
                 st = os.stat(src)
             except OSError:
                 continue
-            key = "%s|%d|%d" % (os.path.normcase(src), st.st_size, int(st.st_mtime))
+            key = self._file_key(src, st)
             prev, self._conv_sizes[src] = self._conv_sizes.get(src), st.st_size
             if key in declined or prev != st.st_size or not st.st_size:
                 continue                      # said "Not now", or new / still being copied
@@ -1438,10 +1537,17 @@ class App:
     def _convert_poll(self, o):
         if self._conv_result is None:
             self.conv_btn.config(text="Cancel  %d %%" % (self._conv_prog * 100))
+            if o.get("auto"):
+                self._update_status = "Converting %s for Pro Tools…  %d %%" % (
+                    os.path.basename(o["auto"]), self._conv_prog * 100)
             self.root.after(250, lambda: self._convert_poll(o))
             return
         err = self._conv_result[1]
         self._conv_cancel = None
+        if o.get("auto"):
+            self._update_status = ""
+            if err:
+                self._auto_decline(o["auto"])
         self.conv_btn.config(text="Convert video…")
         if err == "cancelled":
             log("convert cancelled")
@@ -1454,12 +1560,30 @@ class App:
         dst = os.path.normpath(o["dst"])
         if o["tc"]:
             self.cfg["start_tc_by_file"][dst] = o["tc"]
+        if o.get("auto"):
+            save_settings(self.cfg)
+            self._auto_load(dst, took)
+            return
+        if o["tc"]:
             self.start_var.set(o["tc"])
         if self.video_win.state() == "withdrawn":
             self.apply_video_placement(restore=True)
         self.load_video(dst)
         self._update_status = "Converted in %d:%02d" % (took // 60, took % 60)
         self.root.after(8000, lambda: setattr(self, "_update_status", ""))
+
+    def _auto_load(self, dst, took):
+        """Open an automatically converted video, but never while Pro Tools is playing."""
+        if self.loading or self._offering or self.mtc.snapshot().playing:
+            self._update_status = "Converted. It opens when Pro Tools stops"
+            self.root.after(1000, self._auto_load, dst, took)
+            return
+        self._update_status = "Converted in %d:%02d" % (took // 60, took % 60)
+        self.root.after(8000, lambda: setattr(self, "_update_status", ""))
+        r = self._pt_last
+        if r and os.path.normcase(os.path.join(r["session"], "Video Files")) != os.path.normcase(os.path.dirname(dst)):
+            return                            # another session was opened meanwhile: keep its video
+        self.load_video(dst)
 
     def _ffmpeg_offer(self, then=None):
         self.root.config(cursor="watch")

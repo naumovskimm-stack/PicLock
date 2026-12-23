@@ -16,7 +16,10 @@ audio; PicLock keeps the picture locked to it in VLC.
   45/75/90 at higher rates), 16-bit 48 kHz PCM, .mov. A pop-up lets you keep the frame rate or change it, and
   stamp a start timecode (and burn it into the picture). It saves next to the session's `Video Files` and
   loads the result. Uses ffmpeg: Shutter Encoder's if installed, otherwise PicLock offers to download it.
-- Drop an MP4 (or anything that isn't DNxHD) into the open session's `Video Files` folder and PicLock pops up
+- Every time PicLock opens, it looks at the newest video in the session's `Video Files` folder (or, with Pro Tools
+  closed, the folder the last video came from). If it's an MP4 that has no converted copy yet, it's converted
+  without asking. A .mov is left alone.
+- Drop an MP4 (or another video that isn't a .mov) into the folder while PicLock is running and it pops up
   the same convert options by itself, saving the result next to it. *Not now* doesn't ask again for that file.
 - Reads the start timecode stored in a .mov and sets *Video starts at TC* by itself.
 - Updates itself: when a new release is published here, PicLock offers it on its next start;

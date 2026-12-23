@@ -215,6 +215,36 @@ def _videos_in(folder):
         return []
 
 
+def newest_video(folder):
+    """The most recently modified video directly in this folder, or None."""
+    best = None
+    for v in _videos_in(folder):
+        try:
+            t = os.path.getmtime(v)
+        except OSError:
+            continue
+        if best is None or t > best[0]:
+            best = (t, v)
+    return os.path.normpath(best[1]) if best else None
+
+
+def being_written(path):
+    """True while another program still has the file open for writing (copy, download, export)."""
+    if not IS_WIN:
+        return False
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                              ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    # read access, letting others read but not write: refused if someone is writing
+    h = k.CreateFileW(path, 0x80000000, 1, None, 3, 0, None)
+    if h is None or h == ctypes.c_void_p(-1).value:
+        return ctypes.get_last_error() == 32         # ERROR_SHARING_VIOLATION
+    k.CloseHandle(h)
+    return False
+
+
 _ready_cache = {}
 
 
