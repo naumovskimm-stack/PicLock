@@ -123,19 +123,32 @@ def list_monitors(root):
 
 
 def win_set_noactivate(tk_window, on):
-    """Clicking the video window won't steal keyboard focus from Pro Tools."""
+    """Clicking the video window won't steal keyboard focus from Pro Tools.
+
+    The style is changed from a short helper thread: changing it directly made
+    Windows call back into Tk in the middle of our call, which could close
+    PicLock. Don't wait for the thread: Windows hands the change to the main loop."""
     if not IS_WIN:
         return
     import ctypes
     try:
-        hwnd = ctypes.windll.user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id()
-        GWL_EXSTYLE = -20
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        flags = 0x08000000 | 0x00000080   # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-        style = (style | flags) if on else (style & ~flags)
-        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id()
     except Exception as e:
         log("noactivate: %r" % e)
+        return
+
+    def work():
+        try:
+            GWL_EXSTYLE = -20
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            flags = 0x08000000 | 0x00000080   # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+            new = (style | flags) if on else (style & ~flags)
+            if new != style:
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new)
+        except Exception as e:
+            log("noactivate: %r" % e)
+    threading.Thread(target=work, daemon=True, name="piclock-noactivate").start()
 
 
 def win_bring_to_front(tk_window):
@@ -987,6 +1000,16 @@ class App:
             self.upd_link.place_at(W - edge, y)
 
     # ---------------- dark dialog ----------------
+    def _pick(self, picker, **options):
+        """Show a Windows file or folder picker above the video. The video stops
+        being always-on-top while the picker is open, or it would cover it."""
+        w = self.video_win
+        w.attributes("-topmost", False)
+        try:
+            return picker(parent=self.root, **options)
+        finally:
+            w.attributes("-topmost", True)
+
     def _dialog(self, heading, body=None, note="", buttons=(("OK", True, True),), warn=False, front=False):
         """Small dark modal dialog. buttons: (text, value, is_default). Returns value."""
         d = tk.Toplevel(self.root, bg=C["bg"])
@@ -1049,9 +1072,10 @@ class App:
         d.geometry("+%d+%d" % (max(0, x), max(0, y)))
         d.deiconify()
         win_dark_titlebar(d)
-        if front:          # pops up over Pro Tools
-            d.attributes("-topmost", True)
+        if front or self.video_win.state() != "withdrawn":
+            d.attributes("-topmost", True)    # never behind the always-on-top video
             d.lift()
+        if front:          # pops up over Pro Tools
             d.focus_force()
         d.grab_set()
         if default_btn:
@@ -1319,7 +1343,7 @@ class App:
         """Click on the footer while it shows the outcome of the check."""
         if not self._auto_msg or self._auto_busy or self._conv_cancel or self._offering:
             return
-        d = filedialog.askdirectory(parent=self.root, title="Choose the video folder")
+        d = self._pick(filedialog.askdirectory, title="Choose the video folder")
         if not d:
             return
         d = os.path.normpath(d)
@@ -1535,7 +1559,7 @@ class App:
                            % os.path.basename(path))
 
     def add_videos_dialog(self):
-        for path in filedialog.askopenfilenames(parent=self.root, title="Add videos", filetypes=self.VIDEO_TYPES):
+        for path in self._pick(filedialog.askopenfilenames, title="Add videos", filetypes=self.VIDEO_TYPES):
             self._add_queue.append((self._session, os.path.normpath(path)))
         self._add_next()
 
@@ -1745,7 +1769,8 @@ class App:
         if not ff:
             self._ffmpeg_offer()
             return
-        src = filedialog.askopenfilename(title="Convert video for Pro Tools", filetypes=self.VIDEO_TYPES)
+        src = self._pick(filedialog.askopenfilename, title="Convert video for Pro Tools",
+                             filetypes=self.VIDEO_TYPES)
         if not src:
             return
         src = os.path.normpath(src)
@@ -2058,8 +2083,8 @@ class App:
         poll()
 
     def choose_video(self):
-        path = filedialog.askopenfilename(
-            title="Open video",
+        path = self._pick(
+            filedialog.askopenfilename, title="Open video",
             filetypes=[("Video", "*.mov *.mp4 *.mxf *.avi *.mkv *.m4v *.mpg *.mts *.webm"), ("All files", "*.*")])
         if path:
             if self.video_win.state() == "withdrawn":
