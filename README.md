@@ -16,13 +16,15 @@ audio; PicLock keeps the picture locked to it in VLC.
   45/75/90 at higher rates), 16-bit 48 kHz PCM, .mov. A pop-up lets you keep the frame rate or change it, and
   stamp a start timecode (and burn it into the picture). It saves next to the session's `Video Files` and
   loads the result. Uses ffmpeg: Shutter Encoder's if installed, otherwise PicLock offers to download it.
-- Every time PicLock opens, it looks at the newest video in the session's `Video Files` folder (or, with Pro Tools
-  closed, the folder the last video came from), subfolders included. If it's an MP4 that has no converted copy
-  yet, it's converted without asking. A .mov is left alone. The bottom line of the window says what it did or
-  why it didn't; if no folder was found, click that line to choose one. Details are in `%APPDATA%\PicLock\log.txt`.
-- Drop an MP4 into the session's `Video Files` folder while PicLock is running and it's converted without asking,
-  and saved next to it. The DNxHD format follows the video's frame rate (the nearest standard one if it isn't
-  standard). Other formats aren't converted by themselves: use **Convert video…**.
+- When PicLock opens (or first finds your session), it looks once at the newest video in the session's
+  `Video Files` folder (or, with Pro Tools closed, the folder the last video came from), subfolders included. If it's
+  an MP4 that has no converted copy yet, it's converted without asking. A .mov is left alone. Videos you copy in
+  later are not loaded or converted. The bottom line says what it did or why it didn't; if no folder was found,
+  click that line to choose one. Details are in `%APPDATA%\PicLock\log.txt`.
+- **Several videos in one session:** drag them onto PicLock (or use **Add video…**). MP4s are converted first.
+  With **Follow timecode** ticked, PicLock shows the video with the latest start at or before Pro Tools' position,
+  so give each video its own start timecode. Click a video to stay on it. The list is remembered per session, and
+  such a session opens from its list instead of the newest file. **Remove** takes a video off the list only.
 - Reads the start timecode stored in a .mov and sets *Video starts at TC* by itself.
 - Updates itself: when a new release is published here, PicLock offers it on its next start;
   **Check for updates** (bottom right of the main window) checks any time.

@@ -81,6 +81,20 @@ class TCRate:
         return "%s%02d:%02d:%02d%s%02d" % ("-" if neg else "", h, m, s, sep, f)
 
 
+def pick_video(pos, starts, current=None):
+    """Which of several videos covers pos: the one with the latest start at or
+    before it (so between videos the earlier one stays), else the first one.
+    starts: start in seconds per video, None = unknown. Returns an index or None.
+    current wins when it starts at the same time as the best one."""
+    known = [(s, i) for i, s in enumerate(starts) if s is not None]
+    if pos is None or not known:
+        return None
+    before = [s for s, _ in known if s <= pos + 1e-6]
+    best = max(before) if before else min(s for s, _ in known)
+    same = [i for s, i in known if s == best]
+    return current if current in same else same[0]
+
+
 def parse_tc(text, rate):
     """'01:00:00:00', '1:00:00;00', '01000000', '1.00.00.00' -> seconds."""
     t = text.strip().replace(";", ":").replace(".", ":").replace(",", ":")

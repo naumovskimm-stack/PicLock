@@ -19,7 +19,7 @@ if errorlevel 1 goto nouv
 :build
 echo.
 echo Building... a temporary Python is downloaded into uv's cache.
-uv run --no-project --python 3.12 --with pyinstaller --with pillow --with python-vlc --with python-rtmidi ^
+uv run --no-project --python 3.12 --with pyinstaller --with pillow --with python-vlc --with python-rtmidi --with tkinterdnd2 ^
   pyinstaller --noconfirm --clean PicLock.spec
 if errorlevel 1 goto failed
 

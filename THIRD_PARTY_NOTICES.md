@@ -40,5 +40,7 @@ FFmpeg is licensed under the LGPL v2.1 or later: https://ffmpeg.org/legal.html
 
 - [python-vlc](https://pypi.org/project/python-vlc/) (LGPL-2.1+) - VLC bindings; VLC itself is not bundled.
 - [python-rtmidi](https://pypi.org/project/python-rtmidi/) (MIT) - MIDI input.
+- [tkinterdnd2](https://pypi.org/project/tkinterdnd2/) (MIT) with [tkdnd](https://github.com/petasis/tkdnd)
+  (BSD-style) - drag and drop.
 - [Pillow](https://pypi.org/project/pillow/) (MIT-CMU) - draws the glass look.
 - Python and Tcl/Tk (PSF / BSD-style licences), packed with [PyInstaller](https://pyinstaller.org).
