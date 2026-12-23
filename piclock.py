@@ -1023,11 +1023,12 @@ class App:
             return picker(parent=parent, **options)
         finally:
             self._pickers -= 1
-            if above:
-                above.attributes("-topmost", True)
             if not self._pickers:
                 w.attributes("-disabled", False)
                 w.attributes("-topmost", True)
+            if above:               # after the video, so it ends up in front of it
+                above.attributes("-topmost", True)
+                above.lift()
 
     def _error(self, msg):
         self._pick(lambda parent: error_box(APP, msg, parent))
