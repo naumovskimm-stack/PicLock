@@ -41,7 +41,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -535,7 +535,8 @@ class App:
         self._conv_cancel = None      # threading.Event while a conversion runs
         self._conv_state = {}         # remembered choices of the convert pop-up
         self._conv_sizes = {}         # session video -> size at the last scan (still copying?)
-        self._offering = False        # a "new video in the session" pop-up is open
+        self._offering = False        # the "get ffmpeg" question is open
+        self._session_seen = {}       # Video Files -> videos already there or already handled
         self._auto_done = set()       # Video Files folders already checked for a new MP4 this run
         self._auto_busy = False       # that check, or the MP4 it queued, is still waiting
         self._auto_msg = ""           # its outcome, shown in the footer
@@ -1200,8 +1201,8 @@ class App:
                 self.load_video(last)
         self.root.after(self.PT_SCAN_EVERY_MS, self._pt_scan)
         self._auto_check()
-        if r and r.get("unconverted") and not self._auto_busy:
-            self.root.after(0, lambda: self._offer_session_convert(r))
+        if r:
+            self.root.after(0, lambda: self._session_convert(r))
 
     # Every time PicLock opens: if the newest video in Video Files is an MP4, convert it.
     def _auto_folder(self):
@@ -1358,7 +1359,7 @@ class App:
         self._auto_say("")
         if os.path.exists(dst):
             return
-        # the same choices the pop-up starts with
+        # the file's own frame rate (else the nearest standard one) decides the DNxHD format
         rate = info["rate"] or piclock_convert.nearest_rate(info["fps"])
         nominal = piclock_convert.RATE[info["rate"]][3] if info["rate"] and info["timecode"] else None
         try:
@@ -1379,55 +1380,38 @@ class App:
         del declined[:-200]
         save_settings(self.cfg)
 
-    def _offer_session_convert(self, r):
-        """A video that isn't DNxHD was put in the session's Video Files: offer to convert it."""
-        if self._offering or self._conv_cancel or self.loading or self.mtc.snapshot().playing:
+    def _session_convert(self, r):
+        """An MP4 added to the session's Video Files while PicLock is open: convert it, without asking.
+        Videos that were there when the session was first seen are left to the check above."""
+        folder = os.path.join(r["session"], "Video Files")
+        seen = self._session_seen.get(os.path.normcase(folder))
+        if seen is None:
+            self._session_seen[os.path.normcase(folder)] = {os.path.normcase(v) for v in r["unconverted"]}
             return
-        declined = self.cfg.setdefault("convert_declined", [])
+        seen &= {os.path.normcase(v) for v in r["unconverted"]}      # removed and added again counts as new
+        if self._auto_busy or self._conv_cancel or self._offering:
+            return
         for src in r["unconverted"]:
-            if src.lower().endswith(".mov"):
+            if os.path.normcase(src) in seen or src.lower().endswith(".mov"):
                 continue                      # a .mov is left alone (Convert video... still can)
             try:
                 st = os.stat(src)
             except OSError:
                 continue
-            key = self._file_key(src, st)
             prev, self._conv_sizes[src] = self._conv_sizes.get(src), st.st_size
-            if key in declined or prev != st.st_size or not st.st_size:
-                continue                      # said "Not now", or new / still being copied
-            ff = piclock_convert.find_ffmpeg()
-            if not ff:
-                self._offering = True
-                try:
-                    if self._dialog("New video in %s" % r["session_name"], front=True,
-                                    note="%s isn't DNxHD yet. Converting it needs ffmpeg."
-                                         % os.path.basename(src),
-                                    buttons=(("Not now", False, False), ("Get ffmpeg", True, True))):
-                        self._ffmpeg_offer(then=lambda: self._offer_session_convert(r))
-                    else:
-                        declined.append(key)
-                        save_settings(self.cfg)
-                finally:
-                    self._offering = False
-                return
-            try:
-                info = piclock_convert.probe(ff[1], src)
-            except Exception as e:
-                log("session video %s: %r" % (src, e))     # maybe still copying: try next scan
+            if prev != st.st_size or not st.st_size or piclock_pt.being_written(src):
+                continue                      # new or still being copied: look again at the next scan
+            seen.add(os.path.normcase(src))
+            name = os.path.basename(src)
+            if not src.lower().endswith(".mp4"):
+                self._auto_say("%s isn't an MP4, so it wasn't converted: use Convert video…" % name, 60)
                 continue
-            log("session video needs converting: %s" % src)
-            self._offering = True
-            try:
-                opts = self._convert_dialog(src, info, heading="New video in %s" % r["session_name"],
-                                            folder=os.path.dirname(src), cancel_text="Not now", front=True)
-            finally:
-                self._offering = False
-            if opts:
-                self._convert_start(ff[0], src, info, opts)
-            else:
-                declined.append(key)
-                del declined[:-200]
-                save_settings(self.cfg)
+            if self._file_key(src, st) in self.cfg.get("convert_declined", []):
+                self._auto_say("%s was cancelled or failed before: use Convert video…" % name, 60)
+                continue
+            log("new MP4 in the session, converting: %s" % src)
+            self._auto_busy = True
+            self._auto_start(folder, src)
             return
 
     # ---------------- convert ----------------
@@ -1468,8 +1452,7 @@ class App:
             return os.path.join(r["session"], "Video Files")
         return os.path.dirname(src)
 
-    def _convert_dialog(self, src, info, heading="Convert for Pro Tools", folder=None,
-                        cancel_text="Cancel", front=False):
+    def _convert_dialog(self, src, info):
         """The pop-up: frame rate, timecode stamp, where to save. Returns options or None."""
         pc = piclock_convert
         st = self._conv_state
@@ -1487,7 +1470,7 @@ class App:
         stamp_var = tk.BooleanVar(value=st.get("stamp", True))
         burn_var = tk.BooleanVar(value=st.get("burn", False))
         tc_var = tk.StringVar(value=tc_at(rate_var.get()))
-        folder = {"v": folder or self._convert_folder(src)}
+        folder = {"v": self._convert_folder(src)}
         edited = {"v": False}
         widgets = {}
 
@@ -1570,8 +1553,8 @@ class App:
             widgets["dst"].config(text=os.path.join(folder["v"], pc.output_name(src)))
 
         while True:
-            v = self._dialog(heading, body=body, front=front,
-                             buttons=((cancel_text, None, False), ("Convert", True, True)))
+            v = self._dialog("Convert for Pro Tools", body=body,
+                             buttons=(("Cancel", None, False), ("Convert", True, True)))
             if not v:
                 return None
             rate = rate_var.get()
@@ -1625,8 +1608,9 @@ class App:
         if self._conv_result is None:
             self.conv_btn.config(text="Cancel  %d %%" % (self._conv_prog * 100))
             if o.get("auto"):
-                self._update_status = "Converting %s for Pro Tools…  %d %%" % (
-                    os.path.basename(o["auto"]), self._conv_prog * 100)
+                self._update_status = "Converting %s to DNxHD %d, %s fps…  %d %%" % (
+                    os.path.basename(o["auto"]), piclock_convert.RATE[o["rate"]][4], o["rate"],
+                    self._conv_prog * 100)
             self.root.after(250, lambda: self._convert_poll(o))
             return
         err = self._conv_result[1]
@@ -1635,13 +1619,14 @@ class App:
             self._update_status = ""
             if err:
                 self._auto_decline(o["auto"])
-                self._auto_say("%s wasn't converted: %s" % (os.path.basename(o["auto"]), err), 60)
+                self._auto_say("%s wasn't converted: %s" % (os.path.basename(o["auto"]), err))
         self.conv_btn.config(text="Convert video…")
         if err == "cancelled":
             log("convert cancelled")
             return
         if err:
-            self._dialog("The conversion didn't work", note=err, warn=True)
+            if not o.get("auto"):              # automatic: the bottom line says why, no pop-up
+                self._dialog("The conversion didn't work", note=err, warn=True)
             return
         took = int(time.time() - self._conv_t0)
         log("converted in %ds" % took)

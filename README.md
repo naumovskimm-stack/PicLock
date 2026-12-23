@@ -20,8 +20,9 @@ audio; PicLock keeps the picture locked to it in VLC.
   closed, the folder the last video came from), subfolders included. If it's an MP4 that has no converted copy
   yet, it's converted without asking. A .mov is left alone. The bottom line of the window says what it did or
   why it didn't; if no folder was found, click that line to choose one. Details are in `%APPDATA%\PicLock\log.txt`.
-- Drop an MP4 (or another video that isn't a .mov) into the folder while PicLock is running and it pops up
-  the same convert options by itself, saving the result next to it. *Not now* doesn't ask again for that file.
+- Drop an MP4 into the session's `Video Files` folder while PicLock is running and it's converted without asking,
+  and saved next to it. The DNxHD format follows the video's frame rate (the nearest standard one if it isn't
+  standard). Other formats aren't converted by themselves: use **Convert video…**.
 - Reads the start timecode stored in a .mov and sets *Video starts at TC* by itself.
 - Updates itself: when a new release is published here, PicLock offers it on its next start;
   **Check for updates** (bottom right of the main window) checks any time.
