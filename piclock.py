@@ -140,17 +140,11 @@ def win_set_noactivate(tk_window, on):
 
 def win_bring_to_front(tk_window, stay_on_top):
     """Put a window above the other apps' windows without giving it the keyboard."""
-    if not IS_WIN:
-        return
-    import ctypes
-    from ctypes import wintypes
     try:
-        user32 = ctypes.windll.user32
-        hwnd = wintypes.HWND(user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id())
-        flags = 0x0001 | 0x0002 | 0x0010 | 0x0040   # NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
-        user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, flags)       # topmost
+        tk_window.attributes("-topmost", True)
+        tk_window.lift()
         if not stay_on_top:
-            user32.SetWindowPos(hwnd, wintypes.HWND(-2), 0, 0, 0, 0, flags)   # normal, still in front
+            tk_window.attributes("-topmost", False)
     except Exception as e:
         log("bring to front: %r" % e)
 
@@ -545,6 +539,9 @@ def set_pill(lbl, text, key):
 class App:
     def __init__(self, root):
         self.root = root
+        # an error inside a button or menu must reach log.txt, not vanish
+        root.report_callback_exception = lambda exc, val, tb: log("error: %s: %s (line %s)" % (
+            exc.__name__, val, tb.tb_lineno if tb else "?"))
         self.cfg = load_settings()
         self.mtc = MTCReceiver()
         self.player = None
@@ -746,10 +743,18 @@ class App:
             return
         _, x, y, mw, mh, _ = mons[idx]
         saved = self._saved_video_geom() if (restore and not fs) else None
+        if saved and self._video_fs:
+            # leaving fullscreen after picking another screen: stay on that one
+            size, sx, sy = saved["geom"].replace("+-", "+~").split("+")
+            sw, sh = (int(v) for v in size.split("x"))
+            cx = int(sx.replace("~", "-")) + sw // 2
+            cy = int(sy.replace("~", "-")) + min(sh // 2, 40)
+            if not (x <= cx < x + mw and y <= cy < y + mh):
+                saved = None
         if w.state() == "zoomed":
             w.state("normal")       # un-maximise first, or the new size/position won't stick
         w.withdraw()
-        w.overrideredirect(fs)
+        self.root.tk.call("wm", "overrideredirect", w._w, int(fs))
         if saved:
             w.geometry(saved["geom"])
             w.attributes("-topmost", False)
@@ -770,7 +775,6 @@ class App:
         self._video_fs = fs
         self.cfg["monitor"] = idx
         self.cfg["fullscreen"] = fs
-        log("video window: %s on %s" % ("fullscreen" if fs else "windowed", mons[idx][0]))
         win_bring_to_front(w, fs)
         self.root.after(50, self._after_video_placement)
 
@@ -782,6 +786,9 @@ class App:
         if w.state() == "withdrawn":      # hidden on purpose in the meantime
             return
         win_bring_to_front(w, self._video_fs)
+        i = self._video_monitor()
+        log("video window: %s on %s" % ("fullscreen" if self._video_fs else "windowed",
+                                        self.monitors[i][0] if i is not None else "no screen"))
 
     def toggle_video_window(self):
         if self.video_win.state() == "withdrawn":
@@ -789,6 +796,7 @@ class App:
         else:
             self._remember_video_geom()
             self.video_win.withdraw()
+            log("video window: hidden")
 
     def toggle_status_bar(self):
         on = self.statusbar_var.get()
