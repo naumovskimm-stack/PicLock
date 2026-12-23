@@ -1622,6 +1622,9 @@ class App:
             except ValueError:
                 starts.append(None)
         current = entries.index(self._current_video) if self._current_video in entries else None
+        if current is not None and not self.cfg["start_tc_by_file"].get(self._current_video):
+            self._want = None       # where this one starts isn't known, so nothing can take its place yet
+            return
         i = pick_video(self.engine.session_position(), starts, current)
         want = entries[i] if i is not None else None
         if want is None or want == self._current_video:
