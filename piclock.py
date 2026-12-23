@@ -26,7 +26,10 @@ import piclock_pt
 import piclock_vport
 import piclock_update
 import piclock_convert
-from tkinterdnd2 import TkinterDnD, DND_FILES
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except ImportError:
+    TkinterDnD = None       # no drag and drop; Add video… still works
 
 from piclock_core import (MTCReceiver, SyncEngine, PlayerBase, TCRate, RATE_NAMES,
                           parse_tc, normalize_fps, pick_video)
@@ -543,7 +546,9 @@ class App:
         self._add_waiting = False
         self._picking = False         # the Convert video window is open
         self._want = None             # (video, since) the timecode asks for
-        self._bad = set()             # videos that are missing or didn't load
+        self._bad = set()             # videos that didn't load
+        self._gone = set()            # listed videos whose file is missing just now
+        self._chose = False           # a video was chosen by hand: nothing replaces it
         self._auto_wait = {}          # folder -> the MP4 still being copied at startup
         self._auto_done = set()       # Video Files folders already checked for a new MP4 this run
         self._auto_busy = False       # that check, or the MP4 it queued, is still waiting
@@ -1216,7 +1221,13 @@ class App:
         can_load = isinstance(self.player, VLCPlayer) and not self.loading
         if r:
             self._pt_last = r
-        session = piclock_pt.last_scan["session"] or (r and r["session"])
+        session = piclock_pt.last_scan["session"]
+        if not session and r and not self._session:     # only guess from the video when none is known
+            session = r["session"]
+        back = {p for p in self._gone if os.path.isfile(p)}
+        if back:
+            self._gone -= back
+            self._refresh_list()
         if session and session != self._session and can_load:
             self._open_session(session, r)
         elif first and not session and can_load:
@@ -1294,7 +1305,7 @@ class App:
         """Look at a Video Files folder once per run, in the background."""
         if self._auto_busy or self._conv_cancel:
             return
-        if not folder and not piclock_pt.last_scan["session"] and (self._session or self._auto_done):
+        if not folder and not piclock_pt.last_scan["session"] and (self._session or self._auto_done or self._chose):
             return          # Pro Tools closed or no session: the one check has been made
         folder = folder or self._auto_folder()
         if not folder:
@@ -1412,7 +1423,7 @@ class App:
         rate = info["rate"] or piclock_convert.nearest_rate(info["fps"])
         nominal = piclock_convert.RATE[info["rate"]][3] if info["rate"] and info["timecode"] else None
         # never give a video for the list another video's start
-        guess = None if added or self._entries() else self.start_var.get().strip() or "01:00:00:00"
+        guess = None if added or self._entries() else self._session_start(session)
         base = info["timecode"] or guess
         try:
             tc = piclock_convert.tc_for_rate(base, rate, nominal) if base else None
@@ -1454,28 +1465,32 @@ class App:
 
     def _refresh_list(self):
         entries = self._entries()
+        starts = [self.cfg["start_tc_by_file"].get(p) for p in entries]
         self.video_list.delete(0, "end")
         for i, path in enumerate(entries):
             tc = self.cfg["start_tc_by_file"].get(path) or "no timecode"
-            mark = "   (file is missing)" if not os.path.isfile(path) else ""
+            mark = "   (file is missing)" if not os.path.isfile(path) else \
+                   "   (same start: click to choose)" if starts[i] and starts.count(starts[i]) > 1 else ""
             self.video_list.insert("end", "%-13s %s%s" % (tc, os.path.basename(path), mark))
             if path == self._current_video:
                 self.video_list.selection_set(i)
 
-    def add_video(self, path):
-        """Put a video in this session's list (the loaded one stays in it too)."""
+    def add_video(self, path, file_tc=None):
+        """Put a video in this session's list (the loaded one stays in it too).
+        file_tc: the start timecode stored in the file, if it has one."""
         entries = list(self._entries())
+        if not entries:
+            self.follow_var.set(True)         # a new list follows Pro Tools
         cur = self._current_video
-        if not entries and cur and (not self._session or
-                                    os.path.normcase(cur).startswith(os.path.normcase(self._session) + os.sep)):
+        # the video loaded for this session belongs to the list, wherever it is stored
+        if cur and cur not in entries and (not self._session or
+                                           self._last_by_session.get(os.path.normcase(self._session)) == cur):
             entries.append(cur)
         path = os.path.normpath(path)
         if path not in entries:
             entries.append(path)
-        if path not in self.cfg["start_tc_by_file"]:
-            tc = piclock_convert.read_mov_timecode(path)
-            if tc:
-                self.cfg["start_tc_by_file"][path] = tc
+        if file_tc and path not in self.cfg.get("typed_tc", []):
+            self.cfg["start_tc_by_file"][path] = file_tc     # over a start saved by an older version
         entries.sort(key=lambda p: (self.cfg["start_tc_by_file"].get(p) or "~", os.path.basename(p).lower()))
         self._set_entries(entries)
         log("added to the video list: %s (start %s)" % (path, self.cfg["start_tc_by_file"].get(path)))
@@ -1501,15 +1516,19 @@ class App:
     def _converted_path(self, src):
         """(where to convert src to, True if that file is already there and up to date)."""
         folder = os.path.dirname(src)
+        made = self.cfg.get("converted_from", {})
+        key = self._file_key(src, os.stat(src))
         videos = os.path.join(self._session, "Video Files") if self._session else ""
         if os.path.isdir(videos) and not os.path.normcase(src).startswith(os.path.normcase(videos) + os.sep):
             folder = videos
         stem = os.path.splitext(piclock_convert.output_name(src))[0]
         dst, n = os.path.join(folder, stem + ".mov"), 1
         while os.path.exists(dst):
-            if os.path.getmtime(dst) >= os.path.getmtime(src):
+            # ours for this very file; a name match only counts next to the MP4 itself
+            if made.get(dst) == key or (dst not in made and os.path.dirname(src) == folder
+                                        and os.path.getmtime(dst) >= os.path.getmtime(src)):
                 return dst, True
-            n += 1                                   # an older export: keep it
+            n += 1                                   # another episode or export: keep it
             dst = os.path.join(folder, "%s %d.mov" % (stem, n))
         return dst, False
 
@@ -1525,15 +1544,36 @@ class App:
             if session != self._session:
                 log("not added, another session is open now: %s" % src)
                 continue
-            if not src.lower().endswith(".mp4"):
-                self.add_video(src)
-                continue
-            dst, done = self._converted_path(src)
-            if done:
-                self.add_video(dst)
-                continue
+            self._chose = True
             self._auto_busy = True
-            self._auto_start(None, src, dst)
+            if src.lower().endswith(".mp4"):
+                try:
+                    dst, done = self._converted_path(src)
+                except OSError as e:
+                    log("add %s: %r" % (src, e))
+                    self._auto_busy = False
+                    continue
+                if not done:
+                    self._auto_start(None, src, dst)
+                    continue
+                src = dst
+            self._read_and_add(session, src)
+            return
+
+    def _read_and_add(self, session, path):
+        """Add to the list; the file is read in the background (cloud and network folders are slow)."""
+        self._auto_busy = True
+
+        def work():
+            tc = piclock_convert.read_mov_timecode(path)
+
+            def done():
+                self._auto_busy = False
+                if session == self._session:
+                    self.add_video(path, tc)
+                self._add_next()
+            self.root.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
 
     def _add_retry(self):
         self._add_waiting = False
@@ -1556,6 +1596,7 @@ class App:
             self._auto_say("%s is missing" % os.path.basename(path), 30)
             return
         self.follow_var.set(False)
+        self._chose = True
         if self.video_win.state() == "withdrawn":
             self.apply_video_placement(restore=True)
         if path != self._current_video:
@@ -1570,7 +1611,8 @@ class App:
         for path in entries:
             try:
                 tc = self.cfg["start_tc_by_file"].get(path)
-                starts.append(parse_tc(tc, self.engine.rate) if tc and path not in self._bad else None)
+                skip = path in self._bad or path in self._gone
+                starts.append(parse_tc(tc, self.engine.rate) if tc and not skip else None)
             except ValueError:
                 starts.append(None)
         current = entries.index(self._current_video) if self._current_video in entries else None
@@ -1580,19 +1622,21 @@ class App:
             self._want = None
         elif not self._want or self._want[0] != want:
             self._want = (want, time.time())
-        elif time.time() - self._want[1] >= self.SWITCH_AFTER:
+        # the wait is for scrubbing: while playing, switch at once
+        elif self.mtc.snapshot().playing or time.time() - self._want[1] >= self.SWITCH_AFTER:
             self._want = None
             if os.path.isfile(want):
                 log("timecode is in %s: switching" % os.path.basename(want))
                 self.load_video(want)
             else:
-                self._bad.add(want)
+                self._gone.add(want)
                 self._auto_say("%s is missing" % os.path.basename(want), 30)
                 self._refresh_list()
 
     def _open_session(self, session, r):
         """A Pro Tools session PicLock just found: open its video, this once."""
         self._session, self._want = session, None
+        self._chose = False
         self.follow_var.set(True)
         self._refresh_list()
         entries = [p for p in self._entries() if os.path.isfile(p)]
@@ -1604,6 +1648,16 @@ class App:
             path = last if last and os.path.isfile(last) else r and r["video"]
         if not path:
             return
+        # an MP4 still being copied, or about to be converted, is loaded once that's done
+        if not entries and piclock_pt.being_written(path):
+            return
+        if not entries and path.lower().endswith(".mp4") and not os.path.exists(
+                os.path.join(os.path.dirname(path), piclock_convert.output_name(path))):
+            try:
+                if self._file_key(path, os.stat(path)) not in self.cfg.get("convert_declined", []):
+                    return
+            except OSError:
+                return
         log("Pro Tools session %s -> %s" % (session, path))
         if not (self._current_video and os.path.normcase(self._current_video) == os.path.normcase(path)):
             self.load_video(path, from_pt=os.path.basename(session.rstrip("\\/")))
@@ -1837,10 +1891,15 @@ class App:
         if o["tc"]:
             self.cfg["start_tc_by_file"][dst] = o["tc"]
         if o.get("auto"):
+            try:
+                made = self.cfg.setdefault("converted_from", {})
+                made[dst] = self._file_key(o["auto"], os.stat(o["auto"]))
+            except OSError:
+                pass
             save_settings(self.cfg)
             if o["added"]:
                 if o["session"] == self._session:
-                    self.add_video(dst)
+                    self._read_and_add(o["session"], dst)
             else:
                 self._auto_load(dst, took)
             return
@@ -1849,6 +1908,7 @@ class App:
         if self.video_win.state() == "withdrawn":
             self.apply_video_placement(restore=True)
         self.follow_var.set(False)
+        self._chose = True
         self.load_video(dst)
         self._update_status = "Converted in %d:%02d" % (took // 60, took % 60)
         self.root.after(8000, lambda: setattr(self, "_update_status", ""))
@@ -1867,7 +1927,10 @@ class App:
         if r and not os.path.normcase(dst).startswith(os.path.normcase(os.path.join(r["session"], "Video Files")) + os.sep):
             return                            # another session was opened meanwhile: keep its video
         if self._entries():
-            self.add_video(dst)               # videos were added meanwhile: the timecode decides
+            self._read_and_add(self._session, dst)    # videos were added meanwhile: the timecode decides
+            return
+        if self._chose:
+            self._update_status = "Converted %s. Your chosen video stays open" % os.path.basename(dst)
             return
         self.load_video(dst)
 
@@ -1938,6 +2001,7 @@ class App:
             if self.video_win.state() == "withdrawn":
                 self.apply_video_placement(restore=True)
             self.follow_var.set(False)
+            self._chose = True
             self.load_video(path)
 
     def load_video(self, path, from_pt=None):
@@ -1997,11 +2061,14 @@ class App:
         if emb and path not in self.cfg["start_tc_by_file"]:
             log("start TC from the video file: %s" % emb)
             self.start_var.set(emb)
-        unknown = path in self._entries() and path not in self.cfg["start_tc_by_file"] and not emb
+        known = path in self.cfg["start_tc_by_file"] or emb
+        unknown = path in self._entries() and not known
         if unknown:
             self._start_msg("No timecode: type this video's start, then Enter", error=True)
         else:
-            self.apply_start_tc()
+            if not known and self._session:       # not the start left over from another session
+                self.start_var.set(self._session_start(self._session))
+            self.apply_start_tc(typed=False)
         if emb and self.start_var.get() == emb:
             self._start_msg("Read from the video file")
         save_settings(self.cfg)
@@ -2010,7 +2077,11 @@ class App:
     def _start_msg(self, text, error=False):
         self.start_err.config(text=text, style="Error.Card.TLabel" if error else "Muted.Card.TLabel")
 
-    def apply_start_tc(self):
+    def _session_start(self, session):
+        """The start last used in this session."""
+        return self.cfg.get("start_by_session", {}).get(os.path.normcase(session or ""), "01:00:00:00")
+
+    def apply_start_tc(self, typed=True):
         txt = self.start_var.get().strip()
         try:
             parse_tc(txt, self.engine.rate)
@@ -2028,6 +2099,10 @@ class App:
         self.cfg["start_tc_default"] = txt
         if self.player and self.player.is_loaded() and getattr(self.player, "path", None):
             self.cfg["start_tc_by_file"][self.player.path] = txt
+            if typed and self.player.path not in self.cfg.setdefault("typed_tc", []):
+                self.cfg["typed_tc"].append(self.player.path)
+            if self._session:
+                self.cfg.setdefault("start_by_session", {})[os.path.normcase(self._session)] = txt
             if hasattr(self, "video_list"):
                 self._refresh_list()
         save_settings(self.cfg)
@@ -2200,7 +2275,14 @@ def resource_path(name):
 def main():
     piclock_update.cleanup()      # remove the previous exe left by an update
     win_setup_process()
-    root = TkinterDnD.Tk()      # a Tk window that accepts dropped files
+    root = None
+    if TkinterDnD:
+        try:
+            root = TkinterDnD.Tk()      # a Tk window that accepts dropped files
+        except Exception as e:          # its library is missing or blocked
+            log("drag and drop not available: %r" % e)
+    dnd = root is not None
+    root = root or tk.Tk()
     root.withdraw()
     try:
         # app icon for the title bar / taskbar (bundled into the .exe)
@@ -2216,7 +2298,7 @@ def main():
         log("theme: %r" % e)
     try:
         app = App(root)
-        widgets = [root]
+        widgets = [root] if dnd else []
         while widgets:
             w = widgets.pop()
             widgets += w.winfo_children()
