@@ -38,10 +38,10 @@ def splash_close(wait=False, urgent=False):
     piclock_splash.close(wait, urgent)
 
 
-def error_box(title, msg):
+def error_box(title, msg, parent=None):
     """Error dialog that is never hidden behind the (always-on-top) splash."""
     splash_close(wait=True, urgent=True)
-    messagebox.showerror(title, msg)
+    messagebox.showerror(title, msg, **({"parent": parent} if parent else {}))
 
 
 APP = "PicLock"
@@ -550,6 +550,7 @@ def set_pill(lbl, text, key):
 class App:
     def __init__(self, root):
         self.root = root
+        self._pickers = 0     # Windows pickers / error boxes open over the video
         # an error inside a button or menu must reach log.txt, not vanish
         root.report_callback_exception = lambda exc, val, tb: log("error: %s: %s (line %s)" % (
             exc.__name__, val, tb.tb_lineno if tb else "?"))
@@ -598,7 +599,7 @@ class App:
             self.player.set_window(self.video_frame.winfo_id())
         except Exception as e:
             log(traceback.format_exc())
-            error_box(APP, str(e))
+            self._error(str(e))
             self.player = PlayerBase()
 
         self.engine = SyncEngine(self.mtc, self.player)
@@ -612,7 +613,7 @@ class App:
             self.midi = MidiInput(self.mtc)
         except Exception as e:
             log(traceback.format_exc())
-            error_box(APP, "MIDI could not be initialised:\n%r" % e)
+            self._error("MIDI could not be initialised:\n%r" % e)
         self.refresh_ports(auto_open=True)
 
         # PicLock's own MIDI port (Windows MIDI Services), made in the background
@@ -662,6 +663,8 @@ class App:
             wid.bind("<Button-3>", self._video_menu)
 
     def _video_menu(self, event):
+        if self._pickers:     # a size change now would cover the open picker
+            return
         m = tk.Menu(self.root, tearoff=0, bg=C["card"], fg=C["text"], activebackground=C["accent"],
                     activeforeground="white", selectcolor=C["green"], bd=0, relief="flat",
                     font=(UI, 10))
@@ -773,7 +776,8 @@ class App:
         else:
             ww, hh = mw // 2, mh // 2   # "Half size": half the screen, centred
             w.geometry("%dx%d+%d+%d" % (ww, hh, x + (mw - ww) // 2, y + (mh - hh) // 2))
-        w.attributes("-topmost", True)    # Pro Tools must never cover the picture
+        # Pro Tools must never cover the picture (but an open message must show)
+        w.attributes("-topmost", not self._pickers)
         w.deiconify()
         if saved and saved.get("zoomed"):
             w.state("zoomed")
@@ -784,7 +788,8 @@ class App:
         self._video_fs = fs
         self.cfg["monitor"] = idx
         self.cfg["fullscreen"] = fs
-        win_bring_to_front(w)
+        if not self._pickers:
+            win_bring_to_front(w)
         self.root.after(50, self._after_video_placement)
 
     def _after_video_placement(self):
@@ -794,7 +799,8 @@ class App:
         w = self.video_win
         if w.state() == "withdrawn":      # hidden on purpose in the meantime
             return
-        win_bring_to_front(w)
+        if not self._pickers:
+            win_bring_to_front(w)
         i = self._video_monitor()
         log("video window: %s on %s" % ("fullscreen" if self._video_fs else "windowed",
                                         self.monitors[i][0] if i is not None else "no screen"))
@@ -1001,14 +1007,20 @@ class App:
 
     # ---------------- dark dialog ----------------
     def _pick(self, picker, **options):
-        """Show a Windows file or folder picker above the video. The video stops
-        being always-on-top while the picker is open, or it would cover it."""
+        """Show a Windows file picker or message box above the video. The video
+        stops being always-on-top while it is open, or it would cover it."""
         w = self.video_win
+        self._pickers += 1
         w.attributes("-topmost", False)
         try:
             return picker(parent=self.root, **options)
         finally:
-            w.attributes("-topmost", True)
+            self._pickers -= 1
+            if not self._pickers:
+                w.attributes("-topmost", True)
+
+    def _error(self, msg):
+        self._pick(lambda parent: error_box(APP, msg, parent))
 
     def _dialog(self, heading, body=None, note="", buttons=(("OK", True, True),), warn=False, front=False):
         """Small dark modal dialog. buttons: (text, value, is_default). Returns value."""
@@ -1122,7 +1134,7 @@ class App:
                 save_settings(self.cfg)
         except Exception as e:
             log(traceback.format_exc())
-            error_box(APP, "Could not open MIDI port '%s':\n%s" % (name, e))
+            self._error("Could not open MIDI port '%s':\n%s" % (name, e))
 
     def _vport_poll(self):
         if self._vport_result is None:
@@ -2133,7 +2145,7 @@ class App:
             self.file_label.config(text="(none)")
             self._bad.add(path)
             self._current_video = None
-            error_box(APP, err)
+            self._error(err)
             return
         self._current_video = path
         self._postponed = None
