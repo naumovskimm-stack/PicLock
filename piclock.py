@@ -41,7 +41,7 @@ def error_box(title, msg):
 
 
 APP = "PicLock"
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -331,6 +331,7 @@ DEFAULTS = {
     "status_bar": True,
     "gpu_decoding": False,
     "last_video": "",
+    "video_folder": "",
     "start_tc_default": "01:00:00:00",
     "start_tc_by_file": {},
     "window_geom": "",
@@ -537,6 +538,9 @@ class App:
         self._offering = False        # a "new video in the session" pop-up is open
         self._auto_done = set()       # Video Files folders already checked for a new MP4 this run
         self._auto_busy = False       # that check, or the MP4 it queued, is still waiting
+        self._auto_msg = ""           # its outcome, shown in the footer
+        self._auto_msg_n = 0
+        self._auto_logged = None
 
         root.title("%s %s" % (APP, VERSION))
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -896,6 +900,7 @@ class App:
         # ---- footer: text straight on the glass background ----
         self._last_card.pack_configure(pady=(self._gap, p(40) + P))  # room for the footer
         self.detail = glass.CanvasLabel(self.glass, text="", anchor="w", font=(UI, 9))
+        self.detail.on_click(self.choose_video_folder, C["text"])
         # bottom right: version + "Check for updates" link
         self.upd_link = glass.CanvasLabel(self.glass, text=self._upd_link_text(), anchor="e", font=(UI, 9))
         self.upd_link.on_click(lambda: self._update_check(manual=True), C["text"])
@@ -1194,29 +1199,81 @@ class App:
             if last and os.path.isfile(last):
                 self.load_video(last)
         self.root.after(self.PT_SCAN_EVERY_MS, self._pt_scan)
-        self._auto_check(r)
+        self._auto_check()
         if r and r.get("unconverted") and not self._auto_busy:
             self.root.after(0, lambda: self._offer_session_convert(r))
 
     # Every time PicLock opens: if the newest video in Video Files is an MP4, convert it.
-    def _auto_folder(self, r):
-        """Video Files of the open Pro Tools session, else the one the last video came from."""
-        if r:
-            d = os.path.join(r["session"], "Video Files")
+    def _auto_folder(self):
+        """Video Files of the open Pro Tools session, else the one the last video
+        came from, else the folder chosen by hand."""
+        session = piclock_pt.last_scan["session"]
+        if session:
+            d = os.path.join(session, "Video Files")
+            return d if os.path.isdir(d) else None
+        d = os.path.dirname(self.cfg.get("last_video") or "")
+        while d and os.path.basename(d).lower() != "video files":      # the video may be in a subfolder
+            up = os.path.dirname(d)
+            d = "" if up == d else up
+        for d in (d, self.cfg.get("video_folder")):
+            if d and os.path.isdir(d):
+                return d
+        return None
+
+    def _auto_say(self, msg, seconds=None):
+        """Show (and log) what the check did; seconds=None: until something else happens."""
+        self._auto_msg = msg
+        self._auto_msg_n += 1
+        if msg and msg != self._auto_logged:
+            self._auto_logged = msg
+            log("startup check: %s" % msg)
+        if seconds:
+            n = self._auto_msg_n
+            self.root.after(seconds * 1000, lambda: n == self._auto_msg_n and setattr(self, "_auto_msg", ""))
+
+    def _auto_no_folder(self):
+        scan = piclock_pt.last_scan
+        if scan["session"]:
+            msg = "This session has no Video Files folder. Click here to choose the video folder"
+        elif scan["denied"]:
+            msg = "Pro Tools runs as administrator, so its session can't be seen. Click here to choose the video folder"
+        elif scan["pt"]:
+            msg = "Can't see which session is open in Pro Tools. Click here to choose the video folder"
         else:
-            d = os.path.dirname(self.cfg.get("last_video") or "")
-            if os.path.basename(d).lower() != "video files":
-                return None
-        return d if os.path.isdir(d) else None
+            msg = "Open a Pro Tools session, or click here to choose the video folder"
+        if msg != self._auto_logged and scan["pt"]:
+            log("Pro Tools has %d files open: %s" % (len(scan["files"]), "; ".join(scan["files"][:12])))
+        if msg != self._auto_msg:
+            self._auto_say(msg)
+
+    def choose_video_folder(self):
+        """Click on the footer while it shows the outcome of the check."""
+        if not self._auto_msg or self._auto_busy or self._conv_cancel or self._offering:
+            return
+        d = filedialog.askdirectory(parent=self.root, title="Choose the video folder")
+        if not d:
+            return
+        d = os.path.normpath(d)
+        if os.path.isdir(os.path.join(d, "Video Files")):              # the session folder was picked
+            d = os.path.join(d, "Video Files")
+        self.cfg["video_folder"] = d
+        save_settings(self.cfg)
+        self._auto_done.discard(os.path.normcase(d))
+        self._auto_check(d)
 
     @staticmethod
     def _file_key(path, st):
         return "%s|%d|%d" % (os.path.normcase(path), st.st_size, int(st.st_mtime))
 
-    def _auto_check(self, r):
+    def _auto_check(self, folder=None):
         """Look at a Video Files folder once per run, in the background."""
-        folder = None if self._auto_busy or self._conv_cancel else self._auto_folder(r)
-        if not folder or os.path.normcase(folder) in self._auto_done:
+        if self._auto_busy or self._conv_cancel:
+            return
+        folder = folder or self._auto_folder()
+        if not folder:
+            self._auto_no_folder()
+            return
+        if os.path.normcase(folder) in self._auto_done:
             return
         self._auto_busy = True
         skip = set(self.cfg.get("convert_declined", []))
@@ -1224,52 +1281,82 @@ class App:
         def work():
             try:
                 res = self._auto_find(folder, skip)
-            except Exception:
+            except Exception as e:
                 log(traceback.format_exc())
-                res = "done"
+                res = "Couldn't check the newest video: %s" % e
             self.root.after(0, lambda: self._auto_found(folder, res))
         threading.Thread(target=work, daemon=True).start()
 
     def _auto_find(self, folder, skip):
-        """(ffmpeg, src, info) to convert, "wait" (still being copied) or "done" (nothing to do)."""
+        """(src,) to convert, None while it's still being copied, or a text: why there's nothing to do."""
         src = piclock_pt.newest_video(folder)
-        if not src or not src.lower().endswith(".mp4"):
-            return "done"
-        if os.path.exists(os.path.join(folder, piclock_convert.output_name(src))):
-            return "done"                             # converted before
+        log("startup check: folder %s, newest video %s" % (folder, src))
+        if not src:
+            return "No video in %s" % folder
+        name = os.path.basename(src)
+        if not src.lower().endswith(".mp4"):
+            return "Newest video is %s: not an MP4, left as it is" % name
+        out = piclock_convert.output_name(src)
+        if os.path.exists(os.path.join(os.path.dirname(src), out)):
+            return "Newest video %s is already converted (%s)" % (name, out)
         st = os.stat(src)
         if self._file_key(src, st) in skip:
-            return "done"                             # said "Not now", cancelled or failed before
+            return "%s was cancelled or failed before: use Convert video…" % name
         time.sleep(2)
         now = os.stat(src)
         if not now.st_size or (now.st_size, now.st_mtime) != (st.st_size, st.st_mtime) \
                 or piclock_pt.being_written(src):
-            return "wait"
-        ff = piclock_convert.find_ffmpeg()
-        if not ff:
-            return "done"                             # the pop-up offers to get ffmpeg
-        return ff[0], src, piclock_convert.probe(ff[1], src)
+            return None
+        return (src,)
 
     def _auto_found(self, folder, res):
         if isinstance(res, tuple):
-            log("newest video is an MP4, queued for converting: %s" % res[1])
-            self._auto_start(folder, *res)
+            log("newest video is an MP4, queued for converting: %s" % res[0])
+            self._auto_say("")
+            self._auto_start(folder, res[0])
             return
         self._auto_busy = False
-        if res == "done":
+        if res is None:
+            self._auto_say("The newest MP4 is still being copied. It converts when that's done")
+        else:
             self._auto_done.add(os.path.normcase(folder))
+            self._auto_say(res, 60)
 
-    def _auto_start(self, folder, ffmpeg, src, info):
+    def _auto_start(self, folder, src):
         """Start the queued MP4 as soon as nothing else is going on."""
         if self._conv_cancel or self._offering or self.loading or self.mtc.snapshot().playing:
             self._update_status = "Waiting to convert %s" % os.path.basename(src)
-            self.root.after(1000, self._auto_start, folder, ffmpeg, src, info)
+            self.root.after(1000, self._auto_start, folder, src)
+            return
+        self._update_status = ""
+        name = os.path.basename(src)
+
+        def give_up(why):
+            self._auto_busy = False
+            self._auto_done.add(os.path.normcase(folder))
+            self._auto_say(why)
+        ff = piclock_convert.find_ffmpeg()
+        if not ff:
+            log("startup check: ffmpeg not found, offering to download it")
+            self._auto_say("%s needs ffmpeg to convert" % name)
+            self._offering = True
+            try:
+                self._ffmpeg_offer(then=lambda: self._auto_start(folder, src), lead="%s is a new MP4. " % name,
+                                   fail=lambda: give_up("%s wasn't converted: ffmpeg is missing" % name))
+            finally:
+                self._offering = False
+            return
+        dst = os.path.join(os.path.dirname(src), piclock_convert.output_name(src))
+        try:
+            info = piclock_convert.probe(ff[1], src)
+        except Exception as e:
+            log("probe %s: %r" % (src, e))
+            give_up("Can't read %s, so it wasn't converted" % name)
             return
         self._auto_busy = False
         self._auto_done.add(os.path.normcase(folder))
-        self._update_status = ""
-        dst = os.path.join(folder, piclock_convert.output_name(src))
-        if os.path.exists(dst) or not os.path.isfile(src):
+        self._auto_say("")
+        if os.path.exists(dst):
             return
         # the same choices the pop-up starts with
         rate = info["rate"] or piclock_convert.nearest_rate(info["fps"])
@@ -1279,7 +1366,7 @@ class App:
                                              rate, nominal)
         except ValueError:
             tc = None
-        self._convert_start(ffmpeg, src, info, {"rate": rate, "tc": tc, "burn": False, "dst": dst, "auto": src})
+        self._convert_start(ff[0], src, info, {"rate": rate, "tc": tc, "burn": False, "dst": dst, "auto": src})
 
     def _auto_decline(self, src):
         """Cancelled or failed: don't start this file by itself again."""
@@ -1548,6 +1635,7 @@ class App:
             self._update_status = ""
             if err:
                 self._auto_decline(o["auto"])
+                self._auto_say("%s wasn't converted: %s" % (os.path.basename(o["auto"]), err), 60)
         self.conv_btn.config(text="Convert video…")
         if err == "cancelled":
             log("convert cancelled")
@@ -1581,11 +1669,12 @@ class App:
         self._update_status = "Converted in %d:%02d" % (took // 60, took % 60)
         self.root.after(8000, lambda: setattr(self, "_update_status", ""))
         r = self._pt_last
-        if r and os.path.normcase(os.path.join(r["session"], "Video Files")) != os.path.normcase(os.path.dirname(dst)):
+        if r and not os.path.normcase(dst).startswith(os.path.normcase(os.path.join(r["session"], "Video Files")) + os.sep):
             return                            # another session was opened meanwhile: keep its video
         self.load_video(dst)
 
-    def _ffmpeg_offer(self, then=None):
+    def _ffmpeg_offer(self, then=None, fail=None, lead=""):
+        fail = fail or (lambda: None)
         self.root.config(cursor="watch")
         self.root.update()
         try:
@@ -1599,12 +1688,15 @@ class App:
             self._dialog("Converting needs ffmpeg", warn=True,
                          note="PicLock couldn't reach GitHub to download it. Check the internet "
                               "connection, or install Shutter Encoder (PicLock uses its ffmpeg).")
+            fail()
             return
         if not self._dialog("Converting needs ffmpeg",
-                            note="ffmpeg is the free video engine Shutter Encoder also uses. PicLock can "
-                                 "download it now (%d MB, from github.com/BtbN/FFmpeg-Builds) and keeps it "
+                            front=bool(lead),
+                            note=lead + "ffmpeg is the free video engine Shutter Encoder also uses. PicLock can "
+                                 "download it now (%d MB, from github.com/FFmpeg-Builds/FFmpeg-Builds) and keeps it "
                                  "for next time." % (info["size"] // 1048576),
                             buttons=(("Cancel", False, False), ("Download", True, True))):
+            fail()
             return
         self._conv_cancel = threading.Event()
         self._conv_prog = 0.0
@@ -1633,7 +1725,9 @@ class App:
             self.conv_btn.config(text="Convert video…")
             if err and err != "cancelled":
                 self._dialog("ffmpeg didn't download", note=err, warn=True)
-            elif not err:
+            if err:
+                fail()
+            else:
                 log("ffmpeg downloaded")
                 (then or self.convert_video)()
         poll()
@@ -1843,7 +1937,7 @@ class App:
         self._show_pill(self.sb_state, "● " + (sb_key or "—"), sb_key)
         self._show(self.sb_info, text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
                                  (name, st.get("rate", "-"), off, err_txt))
-        self._show(self.detail, text=self._update_status or
+        self._show(self.detail, text=self._update_status or self._auto_msg or
                    "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
 
     def quit(self):
@@ -1929,6 +2023,7 @@ def main():
         root.attributes("-alpha", 1.0)
     except tk.TclError:
         pass
+    log("PicLock %s started from %s" % (VERSION, sys.executable))
     # look for the Pro Tools session once the window is up
     root.after(500, app._pt_scan)
     root.after(4000, app._update_check)     # then look for a newer PicLock on GitHub

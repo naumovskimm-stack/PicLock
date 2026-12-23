@@ -17,8 +17,9 @@ audio; PicLock keeps the picture locked to it in VLC.
   stamp a start timecode (and burn it into the picture). It saves next to the session's `Video Files` and
   loads the result. Uses ffmpeg: Shutter Encoder's if installed, otherwise PicLock offers to download it.
 - Every time PicLock opens, it looks at the newest video in the session's `Video Files` folder (or, with Pro Tools
-  closed, the folder the last video came from). If it's an MP4 that has no converted copy yet, it's converted
-  without asking. A .mov is left alone.
+  closed, the folder the last video came from), subfolders included. If it's an MP4 that has no converted copy
+  yet, it's converted without asking. A .mov is left alone. The bottom line of the window says what it did or
+  why it didn't; if no folder was found, click that line to choose one. Details are in `%APPDATA%\PicLock\log.txt`.
 - Drop an MP4 (or another video that isn't a .mov) into the folder while PicLock is running and it pops up
   the same convert options by itself, saving the result next to it. *Not now* doesn't ask again for that file.
 - Reads the start timecode stored in a .mov and sets *Video starts at TC* by itself.

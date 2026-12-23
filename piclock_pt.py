@@ -4,6 +4,7 @@ which has no scripting API): looks at the files Pro Tools has open.
   1. AvidVideoEngine.exe holds the session's video open (Video Engine on)
   2. ProTools.exe holds the session's WaveCache.wfm and audio files open
      -> session folder -> its "Video Files" folder
+     (or any other open file whose folder, or one above it, has a .ptx in it)
 
 Read-only: nothing in Pro Tools or the session is changed.
 
@@ -38,6 +39,7 @@ if IS_WIN:
                                      wt.DWORD, wt.BOOL, wt.DWORD]
     _k32.GetFileType.argtypes = [wt.HANDLE]
     _k32.GetFinalPathNameByHandleW.argtypes = [wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD]
+    _k32.QueryDosDeviceW.argtypes = [wt.LPCWSTR, wt.LPWSTR, wt.DWORD]
     _k32.CloseHandle.argtypes = [wt.HANDLE]
     _k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
     _k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
@@ -49,6 +51,24 @@ if IS_WIN:
                     ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260)]
     _k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
     _k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+
+
+# What the last scan saw, for the log and the status line.
+last_scan = {"pt": False, "denied": False, "session": None, "files": []}
+
+
+def _dos_path(handle):
+    """Path of an open file on drives that have no regular mount point (some
+    virtual, cloud and RAM drives), or None."""
+    buf = ctypes.create_unicode_buffer(1024)
+    if not _k32.GetFinalPathNameByHandleW(handle, buf, 1024, 2):      # VOLUME_NAME_NT: \\Device\\X\\...
+        return None
+    nt = buf.value
+    dev = ctypes.create_unicode_buffer(1024)
+    for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        if _k32.QueryDosDeviceW(c + ":", dev, 1024) and nt.lower().startswith(dev.value.lower() + "\\"):
+            return c + ":" + nt[len(dev.value):]
+    return None
 
 
 def _pids_by_name(names):
@@ -164,6 +184,7 @@ def _open_files(pids):
     for pid, handles in mine.items():
         hp = _k32.OpenProcess(0x0040, False, pid)              # PROCESS_DUP_HANDLE
         if not hp:
+            last_scan["denied"] = True                         # e.g. it runs as administrator
             continue
         try:
             for hv in handles:
@@ -180,6 +201,10 @@ def _open_files(pids):
                         elif p.startswith("\\\\?\\"):
                             p = p[4:]
                         result[pid].append(p)
+                    else:
+                        p = _dos_path(dup)
+                        if p:
+                            result[pid].append(p)
                 finally:
                     _k32.CloseHandle(dup)
         finally:
@@ -205,7 +230,33 @@ def _session_dir(pt_files):
                 return d
         except OSError:
             continue
-    return None
+    # a session without audio yet, or with its audio elsewhere: any open file
+    # that sits in (or up to 3 folders below) a folder with a session file
+    seen = {}
+
+    def has_session(d):
+        if d not in seen:
+            try:
+                seen[d] = any(n.lower().endswith((".ptx", ".ptf")) for n in os.listdir(d))
+            except OSError:
+                seen[d] = False
+        return seen[d]
+    system = tuple(os.path.normcase(os.environ[v]) + os.sep for v in
+                   ("ProgramFiles", "ProgramFiles(x86)", "ProgramData", "SystemRoot", "APPDATA", "LOCALAPPDATA")
+                   if os.environ.get(v))
+    counts.clear()
+    for f in pt_files:
+        if os.path.normcase(f).startswith(system):
+            continue
+        d = os.path.dirname(os.path.normpath(f))
+        for _ in range(4):
+            if os.path.dirname(d) == d:                  # the drive itself
+                break
+            if os.path.basename(d).lower() != "session file backups" and has_session(d):
+                counts[d] += 1
+                break
+            d = os.path.dirname(d)
+    return counts.most_common(1)[0][0] if counts else None
 
 
 def _videos_in(folder):
@@ -216,15 +267,16 @@ def _videos_in(folder):
 
 
 def newest_video(folder):
-    """The most recently modified video directly in this folder, or None."""
+    """The most recently modified video in this folder and its subfolders, or None."""
     best = None
-    for v in _videos_in(folder):
-        try:
-            t = os.path.getmtime(v)
-        except OSError:
-            continue
-        if best is None or t > best[0]:
-            best = (t, v)
+    for d, _dirs, _files in os.walk(folder):
+        for v in _videos_in(d):
+            try:
+                t = os.path.getmtime(v)
+            except OSError:
+                continue
+            if best is None or t > best[0]:
+                best = (t, v)
     return os.path.normpath(best[1]) if best else None
 
 
@@ -266,6 +318,7 @@ def find_session_video():
     """-> dict(video=..., session=..., session_name=..., unconverted=[...]) or None.
     unconverted: videos in the session's Video Files that aren't DNxHD .mov and
     have no converted copy (<name>_PICLOCK.mov) next to them."""
+    last_scan.update(pt=False, denied=False, session=None, files=[])
     if not IS_WIN:
         return None
     if os.environ.get("PICLOCK_TEST_SESSION"):          # for testing: pretend this session is open
@@ -275,12 +328,15 @@ def find_session_video():
         pt, engine = pids.get("protools.exe"), pids.get("avidvideoengine.exe")
         if pt is None:
             return None
+        last_scan["pt"] = True
         files = _open_files([p for p in (pt, engine) if p is not None])
-        session = _session_dir(files.get(pt, []))
+        last_scan["files"] = files.get(pt, [])
+        session = _session_dir(files.get(pt, []) + files.get(engine, []))
         engine_videos = [f for f in files.get(engine, []) if f.lower().endswith(VIDEO_EXT)] if engine else []
 
     video = None
     unconverted = []
+    last_scan["session"] = session
     if session:
         vids = _videos_in(os.path.join(session, "Video Files"))
         ready = [v for v in vids if _ready(v)]

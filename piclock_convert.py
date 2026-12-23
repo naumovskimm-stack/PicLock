@@ -10,7 +10,7 @@ so PicLock can set "Video starts at TC" by itself.
 
 ffmpeg / ffprobe come from (first found): PICLOCK_FFMPEG_DIR, PicLock's own
 download folder, a Shutter Encoder install, or PATH. If none is found PicLock
-can download the free LGPL build from github.com/BtbN/FFmpeg-Builds.
+can download the free LGPL build from github.com/FFmpeg-Builds/FFmpeg-Builds.
 """
 import collections, hashlib, json, os, re, shutil, struct, subprocess, threading, urllib.request, zipfile
 
@@ -18,8 +18,9 @@ NO_WINDOW = 0x08000000
 LOCAL = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
 FF_DIR = os.path.join(LOCAL, "PicLock", "ffmpeg")
 FF_API = os.environ.get("PICLOCK_FFMPEG_API",
-                        "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest")
-FF_ASSET = re.compile(r"^ffmpeg-n(\d+(?:\.\d+)*)-latest-win64-lgpl-[\d.]+\.zip$")
+                        "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest")
+# "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip" or "ffmpeg-n9.1-56-ge31618adba-win64-lgpl-9.1.zip"
+FF_ASSET = re.compile(r"^ffmpeg-n(\d+(?:\.\d+)*)(?:-latest|-\d+-g[0-9a-f]+)?-win64-lgpl-[\d.]+\.zip$")
 
 # name, exact fps, ffmpeg rate, nominal (timecode) fps, DNxHD 1080p bitrate (Mb/s)
 RATES = [
@@ -52,7 +53,7 @@ def find_ffmpeg():
 
 
 def ffmpeg_download_info():
-    """Newest release build of ffmpeg (LGPL, Windows 64-bit) on BtbN/FFmpeg-Builds."""
+    """Newest release build of ffmpeg (LGPL, Windows 64-bit) on FFmpeg-Builds/FFmpeg-Builds."""
     req = urllib.request.Request(FF_API, headers={"User-Agent": "PicLock", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=20) as r:
         rel = json.load(r)
