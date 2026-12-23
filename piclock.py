@@ -549,6 +549,9 @@ class App:
         self._bad = set()             # videos that didn't load
         self._gone = set()            # listed videos whose file is missing just now
         self._chose = False           # a video was chosen by hand: nothing replaces it
+        self._postponed = None        # (session, video) held back for the startup check
+        self._postponed_t = 0.0
+        self._removed = set()         # removed from a list: never added back by itself
         self._auto_wait = {}          # folder -> the MP4 still being copied at startup
         self._auto_done = set()       # Video Files folders already checked for a new MP4 this run
         self._auto_busy = False       # that check, or the MP4 it queued, is still waiting
@@ -1483,10 +1486,13 @@ class App:
             self.follow_var.set(True)         # a new list follows Pro Tools
         cur = self._current_video
         # the video loaded for this session belongs to the list, wherever it is stored
-        if cur and cur not in entries and (not self._session or
-                                           self._last_by_session.get(os.path.normcase(self._session)) == cur):
+        if not entries and cur and cur not in self._removed and (
+                not self._session or self._last_by_session.get(os.path.normcase(self._session)) == cur):
             entries.append(cur)
+            if cur not in self.cfg["start_tc_by_file"]:
+                self._start_msg("No timecode: type this video's start, then Enter", error=True)
         path = os.path.normpath(path)
+        self._removed.discard(path)
         if path not in entries:
             entries.append(path)
         if file_tc and path not in self.cfg.get("typed_tc", []):
@@ -1583,7 +1589,7 @@ class App:
         sel = self.video_list.curselection()
         if sel:
             entries = list(self._entries())
-            del entries[sel[0]]              # the file itself is not touched
+            self._removed.add(entries.pop(sel[0]))   # the file itself is not touched
             self._set_entries(entries)
 
     def _pick_entry(self, event=None):
@@ -1650,16 +1656,41 @@ class App:
             return
         # an MP4 still being copied, or about to be converted, is loaded once that's done
         if not entries and piclock_pt.being_written(path):
+            self._postponed = (session, path)
             return
         if not entries and path.lower().endswith(".mp4") and not os.path.exists(
                 os.path.join(os.path.dirname(path), piclock_convert.output_name(path))):
             try:
                 if self._file_key(path, os.stat(path)) not in self.cfg.get("convert_declined", []):
+                    self._postponed = (session, path)
                     return
             except OSError:
                 return
         log("Pro Tools session %s -> %s" % (session, path))
         if not (self._current_video and os.path.normcase(self._current_video) == os.path.normcase(path)):
+            self.load_video(path, from_pt=os.path.basename(session.rstrip("\\/")))
+
+    def _load_postponed(self):
+        """The session's video was held back for the startup check or a copy. If that
+        ended without loading a video, load it now, once."""
+        if not self._postponed:
+            return
+        session, path = self._postponed
+        if session != self._session or self._chose or self._entries():
+            self._postponed = None
+            return
+        if (self._auto_busy or self._conv_cancel or self._offering or self.loading
+                or self.mtc.snapshot().playing or time.time() - self._postponed_t < 1.0):
+            return
+        self._postponed_t = time.time()
+        videos = os.path.join(session, "Video Files")
+        if os.path.isdir(videos) and os.path.normcase(videos) not in self._auto_done:
+            return
+        if not os.path.isfile(path):
+            self._postponed = None
+        elif not piclock_pt.being_written(path):
+            self._postponed = None
+            log("no converted video: loading %s" % path)
             self.load_video(path, from_pt=os.path.basename(session.rstrip("\\/")))
 
     # ---------------- convert ----------------
@@ -2047,6 +2078,7 @@ class App:
             error_box(APP, err)
             return
         self._current_video = path
+        self._postponed = None
         self.file_label.config(text=os.path.basename(path))
         fps = normalize_fps(self.player.fps())
         L = self.player.length()
@@ -2068,7 +2100,7 @@ class App:
         else:
             if not known and self._session:       # not the start left over from another session
                 self.start_var.set(self._session_start(self._session))
-            self.apply_start_tc(typed=False)
+            self.apply_start_tc(typed=False, remember=bool(known))
         if emb and self.start_var.get() == emb:
             self._start_msg("Read from the video file")
         save_settings(self.cfg)
@@ -2081,7 +2113,7 @@ class App:
         """The start last used in this session."""
         return self.cfg.get("start_by_session", {}).get(os.path.normcase(session or ""), "01:00:00:00")
 
-    def apply_start_tc(self, typed=True):
+    def apply_start_tc(self, typed=True, remember=True):
         txt = self.start_var.get().strip()
         try:
             parse_tc(txt, self.engine.rate)
@@ -2097,7 +2129,7 @@ class App:
         self.engine.start_tc_text = txt
         self.engine.wake()
         self.cfg["start_tc_default"] = txt
-        if self.player and self.player.is_loaded() and getattr(self.player, "path", None):
+        if remember and self.player and self.player.is_loaded() and getattr(self.player, "path", None):
             self.cfg["start_tc_by_file"][self.player.path] = txt
             if typed and self.player.path not in self.cfg.setdefault("typed_tc", []):
                 self.cfg["typed_tc"].append(self.player.path)
@@ -2192,6 +2224,7 @@ class App:
             self._shown = {}
         self.root.after(50, self._tick)
         self._follow()
+        self._load_postponed()
         st = self.engine.status
         receiving = st.get("receiving")
         led = "● MTC %s" % st.get("mtc_type", "") if receiving else "● no MTC"
@@ -2275,15 +2308,17 @@ def resource_path(name):
 def main():
     piclock_update.cleanup()      # remove the previous exe left by an update
     win_setup_process()
-    root = None
+    class Root(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
+        pass                            # one Tk window, with the drop methods when available
+    root = Root()
+    root.withdraw()
+    dnd = False
     if TkinterDnD:
         try:
-            root = TkinterDnD.Tk()      # a Tk window that accepts dropped files
+            TkinterDnD.require(root)    # makes the window and its widgets accept dropped files
+            dnd = True
         except Exception as e:          # its library is missing or blocked
             log("drag and drop not available: %r" % e)
-    dnd = root is not None
-    root = root or tk.Tk()
-    root.withdraw()
     try:
         # app icon for the title bar / taskbar (bundled into the .exe)
         base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))

@@ -335,6 +335,12 @@ class SyncEngine:
     MAX_RATE_DEV = 0.12     # max speed change for small errors (12 %)
     MAX_RATE_DEV_BIG = 0.25 # max speed change when more than 2 frames off
     SCRUB_SEEK_GAP = 0.035  # min s between seeks while scrubbing / locating
+    # VLC sometimes ignores the picture of a seek made while paused (it reports the
+    # new time but keeps showing the old frame). A second seek to a slightly
+    # different time in the same frame redraws it; right after a video was loaded
+    # that one can be ignored too, so there are two.
+    NUDGE_AFTER = (0.15, 0.6)   # s after the last seek while stopped
+    NUDGE = 0.005           # s; stays inside the frame up to 100 fps
 
     def __init__(self, mtc, player):
         self.mtc = mtc
@@ -359,6 +365,7 @@ class SyncEngine:
             self.v_rate = 1.0
             self.shown = None           # video time shown while paused
             self.last_seek = -1.0
+            self.nudges = []             # when to repeat the last stopped seek
             self.settling = False
             self.settle_start = 0.0
             self.settle_marker = None
@@ -488,6 +495,11 @@ class SyncEngine:
                     p.seek(want + 0.5 * vfd)
                     self.shown = want
                     self.last_seek = now
+                    self.nudges = [now + t for t in self.NUDGE_AFTER]
+            elif self.nudges and now >= self.nudges[0]:
+                self.nudges.pop(0)
+                # alternate, so each seek asks for a time other than the one before
+                p.seek(want + 0.5 * vfd + (self.NUDGE if self.nudges else 0.0))
             if target < 0:
                 st["state"] = "BEFORE START"
             elif target > last_frame:
@@ -499,7 +511,8 @@ class SyncEngine:
         st["speed"] = self.v_rate
         st["seek_lead_ms"] = self.seek_lead * 1000
         # parked on the right frame with the transport stopped: rest until something changes
-        self._idle = (not snap.playing and not self.v_playing and st.get("lock") == "LOCKED")
+        self._idle = (not snap.playing and not self.v_playing and st.get("lock") == "LOCKED"
+                      and not self.nudges)
         self.status = st
 
     def _estimate(self, now):
@@ -520,6 +533,7 @@ class SyncEngine:
 
     def _playing_step(self, now, target, vfd, st):
         p = self.player
+        self.nudges = []
         if not self.v_playing:
             # transport started: we are normally already parked on the right frame
             if self.shown is None or abs(self.shown - target) > 2 * vfd:
