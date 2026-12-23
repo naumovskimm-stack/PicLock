@@ -1011,13 +1011,20 @@ class App:
         stops being always-on-top while it is open, or it would cover it, and
         ignores clicks, or one click would bring it back in front."""
         w = self.video_win
+        parent = options.pop("parent", self.root)
+        above = parent.winfo_toplevel()      # a PicLock dialog is on top itself
+        above = above if above is not self.root and above.attributes("-topmost") else None
         self._pickers += 1
+        if above:
+            above.attributes("-topmost", False)
         w.attributes("-topmost", False)
         w.attributes("-disabled", True)
         try:
-            return picker(parent=self.root, **options)
+            return picker(parent=parent, **options)
         finally:
             self._pickers -= 1
+            if above:
+                above.attributes("-topmost", True)
             if not self._pickers:
                 w.attributes("-disabled", False)
                 w.attributes("-topmost", True)
@@ -1884,7 +1891,7 @@ class App:
             widgets["dst"].pack(side="left")
 
             def change():
-                d = filedialog.askdirectory(parent=col, initialdir=folder["v"] if os.path.isdir(folder["v"])
+                d = self._pick(filedialog.askdirectory, parent=col, initialdir=folder["v"] if os.path.isdir(folder["v"])
                                             else os.path.dirname(src), title="Save converted video to")
                 if d:
                     folder["v"] = os.path.normpath(d)
