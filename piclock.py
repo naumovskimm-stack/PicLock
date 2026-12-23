@@ -138,6 +138,23 @@ def win_set_noactivate(tk_window, on):
         log("noactivate: %r" % e)
 
 
+def win_bring_to_front(tk_window, stay_on_top):
+    """Put a window above the other apps' windows without giving it the keyboard."""
+    if not IS_WIN:
+        return
+    import ctypes
+    from ctypes import wintypes
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = wintypes.HWND(user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id())
+        flags = 0x0001 | 0x0002 | 0x0010 | 0x0040   # NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
+        user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, flags)       # topmost
+        if not stay_on_top:
+            user32.SetWindowPos(hwnd, wintypes.HWND(-2), 0, 0, 0, 0, flags)   # normal, still in front
+    except Exception as e:
+        log("bring to front: %r" % e)
+
+
 # --------------------------------------------------------------------------
 # VLC player
 # --------------------------------------------------------------------------
@@ -750,12 +767,21 @@ class App:
         if not fs:
             win_dark_titlebar(w)
         win_set_noactivate(w, fs)
-        if fs:
-            w.lift()
         self._video_fs = fs
         self.cfg["monitor"] = idx
         self.cfg["fullscreen"] = fs
-        self.root.after(50, self.root.focus_force)
+        log("video window: %s on %s" % ("fullscreen" if fs else "windowed", mons[idx][0]))
+        win_bring_to_front(w, fs)
+        self.root.after(50, self._after_video_placement)
+
+    def _after_video_placement(self):
+        """The control window takes the keyboard back, which can put it (or
+        another app) over the video: make sure the video is still showing."""
+        self.root.focus_force()
+        w = self.video_win
+        if w.state() == "withdrawn":      # hidden on purpose in the meantime
+            return
+        win_bring_to_front(w, self._video_fs)
 
     def toggle_video_window(self):
         if self.video_win.state() == "withdrawn":
