@@ -5,3 +5,4 @@ __pycache__/
 PicLock.exe
 *.exe.old
 *.exe.new
+splash_*.png
