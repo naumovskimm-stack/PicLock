@@ -138,13 +138,11 @@ def win_set_noactivate(tk_window, on):
         log("noactivate: %r" % e)
 
 
-def win_bring_to_front(tk_window, stay_on_top):
-    """Put a window above the other apps' windows without giving it the keyboard."""
+def win_bring_to_front(tk_window):
+    """Keep a window above the other apps' windows without giving it the keyboard."""
     try:
         tk_window.attributes("-topmost", True)
         tk_window.lift()
-        if not stay_on_top:
-            tk_window.attributes("-topmost", False)
     except Exception as e:
         log("bring to front: %r" % e)
 
@@ -757,14 +755,12 @@ class App:
         self.root.tk.call("wm", "overrideredirect", w._w, int(fs))
         if saved:
             w.geometry(saved["geom"])
-            w.attributes("-topmost", False)
         elif fs:
             w.geometry("%dx%d+%d+%d" % (mw, mh, x, y))
-            w.attributes("-topmost", True)
         else:
             ww, hh = mw // 2, mh // 2   # "Half size": half the screen, centred
             w.geometry("%dx%d+%d+%d" % (ww, hh, x + (mw - ww) // 2, y + (mh - hh) // 2))
-            w.attributes("-topmost", False)
+        w.attributes("-topmost", True)    # Pro Tools must never cover the picture
         w.deiconify()
         if saved and saved.get("zoomed"):
             w.state("zoomed")
@@ -775,7 +771,7 @@ class App:
         self._video_fs = fs
         self.cfg["monitor"] = idx
         self.cfg["fullscreen"] = fs
-        win_bring_to_front(w, fs)
+        win_bring_to_front(w)
         self.root.after(50, self._after_video_placement)
 
     def _after_video_placement(self):
@@ -785,7 +781,7 @@ class App:
         w = self.video_win
         if w.state() == "withdrawn":      # hidden on purpose in the meantime
             return
-        win_bring_to_front(w, self._video_fs)
+        win_bring_to_front(w)
         i = self._video_monitor()
         log("video window: %s on %s" % ("fullscreen" if self._video_fs else "windowed",
                                         self.monitors[i][0] if i is not None else "no screen"))
