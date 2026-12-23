@@ -1008,15 +1008,18 @@ class App:
     # ---------------- dark dialog ----------------
     def _pick(self, picker, **options):
         """Show a Windows file picker or message box above the video. The video
-        stops being always-on-top while it is open, or it would cover it."""
+        stops being always-on-top while it is open, or it would cover it, and
+        ignores clicks, or one click would bring it back in front."""
         w = self.video_win
         self._pickers += 1
         w.attributes("-topmost", False)
+        w.attributes("-disabled", True)
         try:
             return picker(parent=self.root, **options)
         finally:
             self._pickers -= 1
             if not self._pickers:
+                w.attributes("-disabled", False)
                 w.attributes("-topmost", True)
 
     def _error(self, msg):
