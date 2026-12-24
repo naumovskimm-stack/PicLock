@@ -182,7 +182,7 @@ class PictureWindow:
         for r in ((0, 0, W, y), (0, y + ph, W, H - y - ph), (0, y, x, ph), (x + pw, y, W - x - pw, ph)):
             if r[2] > 0 and r[3] > 0:
                 self.g.PatBlt(dc, *r, 0x42)
-        self.g.SetDIBitsToDevice(dc, x, y, pw, ph, 0, 0, 0, ph, data, ctypes.byref(head), 0)
+        return self.g.SetDIBitsToDevice(dc, x, y, pw, ph, 0, 0, 0, ph, data, ctypes.byref(head), 0)
 
 
 def scale(frame, conv, size):

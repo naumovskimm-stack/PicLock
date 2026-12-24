@@ -15,7 +15,7 @@ import time
 import av
 
 import piclock_frames as frames
-from piclock_core import PlayerBase
+from piclock_core import PlayerBase, normalize_fps
 
 AHEAD = 8                       # frames kept ready after the current one
 MAX_BYTES = 120 * 1024 * 1024   # of scaled pictures; fewer frames if larger
@@ -65,7 +65,7 @@ class _Video:
     def __init__(self, path):
         self.path = path
         self.reader = frames.FrameReader(path)      # raises for anything but DNxHD
-        self.fps = self.reader.fps
+        self.fps = normalize_fps(self.reader.fps)    # as the engine counts: 23.98 means 23.976
         self.count = self.reader.count
         if not self.count:
             self.count = int((self.reader.c.duration or 0) / 1e6 * self.fps)
@@ -96,12 +96,17 @@ class OwnPlayer(frames.PictureWindow, PlayerBase):
         super().__init__(parent, width, height, log)
         self.screen = _Screen()
         self.path = None
-        self.problem = ""       # why the picture is not following, if it is not
+        self._read_problem = self._draw_problem = ""     # one for each thread
         self.drawn = None       # number of the frame really on screen
         self._video = None
         self._clock = threading.Lock()
         self._pos, self._at, self._rate, self._running = 0.0, time.perf_counter(), 1.0, False
         self._jumps = 0         # seeks so far
+
+    @property
+    def problem(self):
+        """Why the picture is not following, if it is not."""
+        return self._read_problem or self._draw_problem
 
     # ---- loading ----------------------------------------------------------
     def load(self, path):
@@ -109,7 +114,7 @@ class OwnPlayer(frames.PictureWindow, PlayerBase):
         v = _Video(path)
         with self._clock:
             self._pos, self._rate, self._running = 0.0, 1.0, False
-        self.problem = ""
+        self._read_problem = self._draw_problem = ""
         self.path = path
         self._video = v
         v.threads = [threading.Thread(target=self._read, args=(v,), name="own-read", daemon=True),
@@ -128,7 +133,7 @@ class OwnPlayer(frames.PictureWindow, PlayerBase):
             v.ring.clear()
         self.hide()
         self.drawn = None
-        self.problem = ""
+        self._read_problem = self._draw_problem = ""
         with self._lock:
             self._bits = None
 
@@ -203,15 +208,15 @@ class OwnPlayer(frames.PictureWindow, PlayerBase):
                 if frame is None:
                     raise ValueError("no frame %d" % k)
                 v.ring[k] = (size, frames.scale(frame, conv, size))
-                if self.problem:
+                if self._read_problem:
                     self.log("own player: reading the video again")
-                    self.problem = ""
+                    self._read_problem = ""
             except Exception as e:
                 failed = time.monotonic()
-                if not self.problem:
+                if not self._read_problem:
                     self.log("own player: cannot read the video: %r" % e)
                     if v.on:
-                        self.problem = "The video can't be read: check its disk or file"
+                        self._read_problem = "The video can't be read: check its disk or file"
                 if v.reader:
                     try:
                         v.reader.close()
@@ -254,13 +259,20 @@ class OwnPlayer(frames.PictureWindow, PlayerBase):
                     self._bits = entry[1]
                 self.show()
                 dc = self.u.GetDC(self.hwnd)
+                if not dc:
+                    raise OSError("Windows gave no drawing surface")
                 try:
-                    self._paint(dc)
+                    if not self._paint(dc):
+                        raise OSError("Windows did not draw the picture")
                     self.g.GdiFlush()
                 finally:
                     self.u.ReleaseDC(self.hwnd, dc)
                 shown = (n, size)
                 self.drawn = n
+                if failed:
+                    failed = False
+                    self._draw_problem = ""
+                    self.log("own player: drawing again")
                 if stats:
                     t = time.perf_counter()
                     if stats.last and stats.last[2] == jumps:
@@ -272,7 +284,7 @@ class OwnPlayer(frames.PictureWindow, PlayerBase):
                 if not failed:
                     failed = True
                     self.log("own player: drawing failed: %r" % e)
-                    self.problem = "The picture can't be drawn: see log.txt"
+                    self._draw_problem = "The picture can't be drawn: see log.txt"
                 time.sleep(0.5)
 
     def _report(self, s, now):

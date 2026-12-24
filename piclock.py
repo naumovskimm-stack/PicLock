@@ -615,6 +615,7 @@ class App:
         self.vlc = None
         self._vlc_error = ""
         self._player_note = ""       # which player shows the loaded video, and why
+        self._tried = None           # the video last asked for, loaded or not
         self.video_win.update_idletasks()
         self._build_own_player()
         try:
@@ -2242,6 +2243,7 @@ class App:
         self.file_label.config(text="Loading %s …" % os.path.basename(path))
         self.vinfo.config(text="")
         path = os.path.normpath(path)
+        self._tried = path
         tc = self.cfg["start_tc_by_file"].get(path)
         if tc:
             self.start_var.set(tc)
@@ -2272,7 +2274,7 @@ class App:
         one of them holds the file. Called with the engine's lock held."""
         if self.still:
             self.still.open(None)
-        why = ""
+        why = "own player not available" if self.cfg.get("own_player") and not self.own else ""
         player = None
         if use_own:
             if self.vlc and self.vlc.is_loaded():
@@ -2305,8 +2307,10 @@ class App:
         self.cfg["own_player"] = bool(self.own_var.get())
         save_settings(self.cfg)
         log("own player %s" % ("on" if self.cfg["own_player"] else "off"))
-        if self._current_video and os.path.isfile(self._current_video):
-            self.load_video(self._current_video, from_pt=self._load_from_pt)
+        path = self._current_video or self._tried     # also one that failed without this player
+        if path and os.path.isfile(path):
+            self._bad.discard(path)
+            self.load_video(path, from_pt=self._load_from_pt)
 
     def _loaded(self, path, err):
         self.loading = False
