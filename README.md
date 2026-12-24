@@ -77,7 +77,8 @@ MIDI ports (Windows MIDI Services), or two loopMIDI ports named **PicLock HUI Ou
 The bottom line says why when loops aren't being followed. The first jump back shows a moment late, and loops
 shorter than about 0.3 s aren't followed.
 
-**Remove it:** untick **Follow loops** and set that row in MIDI Controllers back to none. While PicLock is closed,
+**Remove it:** untick **Follow loops** and set that row in MIDI Controllers back to none. Until you restart PicLock it still answers Pro Tools,
+but ignores the counter. While PicLock is closed,
 Pro Tools may say it can't communicate with the HUI; that is harmless.
 
 ## Using it

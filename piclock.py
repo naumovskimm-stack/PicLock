@@ -1188,13 +1188,17 @@ class App:
         self.cfg["follow_loops"] = on
         save_settings(self.cfg)
         log("Follow loops: %s" % ("on" if on else "off"))
+        # the HUI link is never closed while PicLock runs (see piclock_hui)
         if self.hui:
-            self.hui.close()
-            self.hui = None
+            self.hui.active = False
         self.mtc.clear_loop()
         self.engine.wake()
         if on:
-            self._open_hui()
+            if self.hui and self.hui.state != "failed":
+                self._loop_note = None
+                self.hui.active = True
+            else:
+                self._open_hui()
             self._pick(messagebox.showinfo, title="PicLock - Follow loops", message=(
                 "Set this up once, with PicLock left open:\n\n"
                 "1. Restart Pro Tools, so it sees PicLock's two new MIDI ports.\n"
@@ -1209,7 +1213,7 @@ class App:
 
     def _loop_text(self):
         """What the bottom line says about loops; also keeps log.txt up to date."""
-        if not self.hui:
+        if not self.hui or not self.hui.active:
             return ""
         problem = self.hui.problem()
         loop = self.mtc.loop_status()[0]
@@ -2400,7 +2404,7 @@ class App:
         loops = self._loop_text()
         self._show(self.detail, text=self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
                    "Seek lead %.0f ms   %s%s" % (
-                       st.get("seek_lead_ms", 0), "Following loops   " if self.hui else "", st.get("detail", "")))
+                       st.get("seek_lead_ms", 0), "Following loops   " if self.hui and self.hui.active else "", st.get("detail", "")))
 
     def quit(self):
         if self._conv_cancel:
@@ -2410,10 +2414,8 @@ class App:
             self._remember_video_geom()
             save_settings(self.cfg)
             self.engine.stop()
-            if self.midi:
-                self.midi.close()
-            if self.hui:
-                self.hui.close()
+            # MIDI inputs are not closed: closing one while a message arrives can
+            # freeze PicLock. main() ends the process, and Windows closes them.
             # The "PicLock MTC" port is left in place on purpose: Pro Tools only looks
             # for MIDI ports when it starts, so removing it would cut Pro Tools off
             # until it restarts. The next PicLock takes the same port over; Windows
@@ -2509,6 +2511,10 @@ def main():
     root.mainloop()
     if app._restart_path:
         piclock_update.restart(app._restart_path)
+    if app._conv_cancel:
+        time.sleep(0.5)      # a conversion was running: let it stop ffmpeg
+    # not a normal exit: Python's clean-up would close the MIDI inputs (see quit)
+    os._exit(0)
 
 
 if __name__ == "__main__":

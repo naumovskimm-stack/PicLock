@@ -70,7 +70,12 @@ class HuiDecoder:
 
 
 class HuiLink:
-    """The two ports and the decoder. open() and close() work in the background."""
+    """The two ports and the decoder; open() works in the background.
+
+    The ports are never closed while PicLock runs: closing a MIDI input while a
+    message is arriving can freeze the whole program (python-rtmidi). Switching
+    "Follow loops" off only sets `active`: pings are still answered, the counter
+    is ignored."""
 
     PING_TIMEOUT = 3.0      # Pro Tools pings about every 0.8 s
 
@@ -78,11 +83,11 @@ class HuiLink:
         self.receiver = receiver
         self.dll_path = dll_path
         self.log = log
-        self.state = "starting"      # starting / open / failed / closed
+        self.state = "starting"      # starting / open / failed
+        self.active = True           # "Follow loops" is ticked
         self.error = ""
         self.decoder = None
         self._midi = []
-        self._lock = threading.Lock()
         self._thread = None
         self._opened_at = 0.0
 
@@ -111,23 +116,22 @@ class HuiLink:
                     raise RuntimeError(why or "the ports %s and %s didn't appear" % (OUT_PORT, IN_PORT))
                 else:
                     time.sleep(0.2)
-            with self._lock:
-                if self.state == "closed":
-                    return
-                writer.open_port(names[1])
-                self.decoder = HuiDecoder(writer.send_message, self.receiver.on_counter)
-                reader.ignore_types(sysex=False, timing=True, active_sense=True)
-                reader.set_callback(self._cb)
-                reader.open_port(names[0])
-                self._midi = [reader, writer]
-                self._opened_at = time.perf_counter()
-                self.state = "open"
+            writer.open_port(names[1])
+            self.decoder = HuiDecoder(writer.send_message, self._counter)
+            reader.ignore_types(sysex=False, timing=True, active_sense=True)
+            reader.set_callback(self._cb)
+            self._midi = [reader, writer]
+            reader.open_port(names[0])
+            self._opened_at = time.perf_counter()
+            self.state = "open"
         except Exception as e:
             self.error = str(e)
-            with self._lock:
-                if self.state != "closed":
-                    self.state = "failed"
+            self.state = "failed"
             self.log("Follow loops: %s" % e)
+
+    def _counter(self, digits, t):
+        if self.active:
+            self.receiver.on_counter(digits, t)
 
     @staticmethod
     def _index(ports, name):
@@ -139,24 +143,6 @@ class HuiLink:
         except Exception as e:
             self.log("HUI: %r" % e)
 
-    def close(self, wait=1.0):
-        """Close PicLock's ends. The ports stay (like "PicLock MTC"): Pro Tools
-        only looks for MIDI ports when it starts."""
-        def run():
-            with self._lock:
-                self.state = "closed"
-                midi, self._midi = self._midi, []
-                for m in midi:
-                    try:
-                        m.close_port()
-                        m.delete()
-                    except Exception:
-                        pass
-
-        t = threading.Thread(target=run, daemon=True)
-        t.start()
-        t.join(wait)
-
     def problem(self, now=None):
         """Why loops aren't being followed, or "" when they are."""
         if now is None:
@@ -164,7 +150,7 @@ class HuiLink:
         if self.state == "starting":
             return "making the HUI ports…"
         if self.state != "open":
-            return "not working: %s" % (self.error or "closed")
+            return "not working: %s" % self.error
         ping = self.decoder.last_ping
         if ping is None or now - ping > self.PING_TIMEOUT:
             if ping is None and now - self._opened_at < self.PING_TIMEOUT:
@@ -173,6 +159,8 @@ class HuiLink:
         if not self.decoder.in_timecode():
             return "set Pro Tools' main counter to Timecode"
         problem = self.receiver.loop_status(now)[1]
+        if problem == "late":
+            return "joined mid-play, press Stop, then Play"
         if problem == "unreadable":
             return "waiting for Pro Tools' full counter"
         if problem == "silent":

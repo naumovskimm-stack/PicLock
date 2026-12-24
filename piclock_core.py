@@ -173,6 +173,8 @@ class MTCReceiver:
     # Following Pro Tools' loops (see on_counter)
     COUNTER_SILENT = 0.5  # s without a counter message while playing = silent
     COUNTER_DELAY = 0.05  # s the counter trails MTC, until measured
+    DELAY_RANGE = (-0.1, 0.3)   # s: a believable delay; more means loops went by unseen
+    COUNTER_AGREE = 5     # readings in a row that overrule the offset
     COUNTER_REFINE = 11   # measurements after a wrap (the first and 10 more)
 
     def __init__(self):
@@ -343,11 +345,21 @@ class MTCReceiver:
         self._prev_counter = None   # s, last readable counter of this run
         self._missed = False        # the counter was silent or unreadable
         self._run_tc = None         # first timecode of this run
+        self._start_seen = self._last_msg > 0   # MIDI arrived before this run
+        self._odd = []              # readings that disagree with the offset
+        self._late = False          # joined mid-run: no offset until the next one
 
-    def clear_loop(self):
+    def clear_loop(self, now=None):
+        """"Follow loops" was switched: forget the offset. Switched on while
+        playing, loops may have gone by unseen, so wait for the next run."""
+        if now is None:
+            now = time.perf_counter()
         with self._lock:
             self._delays = []
             self._new_run()
+            self._counter_t = -1.0
+            self._counter_ok = True
+            self._late = (now - self._last_qf) < self.STOP_TIMEOUT
 
     def _counter_seconds(self, digits, rate):
         """digits: the counter, rightmost first (FF SS MM HH), None = not sent.
@@ -355,6 +367,8 @@ class MTCReceiver:
         are still the ones the run started with."""
         d = list(digits)
         if None in d:
+            if not self._start_seen:
+                return None
             k = d.index(None)
             if k < 2 or any(x is not None for x in d[k:]):
                 return None
@@ -377,11 +391,14 @@ class MTCReceiver:
             self._counter_ok = digits is not None
             # stopped: the counter's return to the selection start isn't a wrap
             if self._mmc_stopped or (t - self._last_qf) >= self.STOP_TIMEOUT \
-                    or self._run_tc is None:
+                    or self._run_tc is None or self._late:
                 return
             rate = self.tc_rate
             value = None if digits is None else self._counter_seconds(digits, rate)
             if value is None:
+                # opened mid-run with digits never sent: nothing to compare with
+                if digits is not None and not self._start_seen and None in digits:
+                    self._late = True
                 self._counter_ok = False
                 self._missed = True
                 return
@@ -395,15 +412,29 @@ class MTCReceiver:
                 else self._counter_delay
             frame = 1.0 / rate.fps
             back = prev is not None and prev - value > 2.01 * frame
-            if back or (missed and diff - delay - self._loop > 2.01 * frame):
+            seen = self._wrapped or bool(self._delays)     # a normal reading came first
+            low, high = self.DELAY_RANGE
+            if back or (missed and seen and diff - delay - self._loop > 2.01 * frame):
                 self._wrapped = True
                 self._refine = [diff - delay]
-            elif self._refine is not None and len(self._refine) < self.COUNTER_REFINE:
-                self._refine.append(diff - delay)
-            else:
-                if not self._wrapped:
+                self._odd = []
+            elif not self._wrapped:
+                if low <= diff <= high:
                     self._delays.append(diff)
                     del self._delays[:-50]
+                elif not seen:
+                    self._late = True       # the first reading is already looped
+                return
+            elif len(self._refine) < self.COUNTER_REFINE:
+                self._refine.append(diff - delay)
+            elif abs(diff - delay - self._loop) > 2.01 * frame:
+                # jumped without going back: measure again
+                self._odd.append(diff - delay)
+                if len(self._odd) < self.COUNTER_AGREE:
+                    return
+                self._refine, self._odd = self._odd, []
+            else:
+                self._odd = []
                 return
             loop = statistics.median(self._refine)
             self._loop = loop if loop > 2 * frame else 0.0
@@ -414,7 +445,9 @@ class MTCReceiver:
             now = time.perf_counter()
         with self._lock:
             playing = (now - self._last_qf) < self.STOP_TIMEOUT and not self._mmc_stopped
-            if not self._counter_ok:
+            if self._late and playing:
+                problem = "late"
+            elif not self._counter_ok:
                 problem = "unreadable"
             elif playing and self._run_qf > 48 \
                     and now - self._counter_t > self.COUNTER_SILENT:
