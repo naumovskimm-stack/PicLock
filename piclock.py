@@ -2223,10 +2223,10 @@ class App:
             try:
                 with self.engine.lock:
                     start = tc or self._embedded_tc
-                    if start:       # the new video never runs on the old one's start
-                        self.engine.start_tc_text = start
                     if not self.engine.wait_recover():
                         raise RuntimeError("Video player hangs: restart PicLock")
+                    if start:       # the new video never runs on the old one's start
+                        self.engine.start_tc_text = start
                     if self.engine.still:
                         self.engine.still.open(None)
                     self.player.load(path)

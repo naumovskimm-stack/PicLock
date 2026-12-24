@@ -516,6 +516,7 @@ class SyncEngine:
     # once it rests, and stays covered at play until it shows pictures again.
     STILL_REST = 0.15       # s
     HANDOVER_MAX = 0.5      # s
+    STILL_LATE = 0.5        # s without the wanted or any new own picture: use the player's
 
     def __init__(self, mtc, player):
         self.mtc = mtc
@@ -563,6 +564,8 @@ class SyncEngine:
             self._still_n = None        # frame asked of the own picture, and since when
             self._still_t = 0.0
             self._handover = None       # (give up at, pictures, player time) at play
+            self._still_seen = (-1, 0.0)    # last own picture seen, and since when
+            self._still_late = False
             if self.still:
                 self.still.hide()
             self.v_playing = False
@@ -653,23 +656,6 @@ class SyncEngine:
             return
         self._idle = False
 
-        if self._recovering:
-            if self._recovering.is_alive():
-                st["state"] = "PLAY" if snap.playing else "STOP"
-                st["lock"] = "SYNCING"
-                if now - self._recover_t >= self.HANG_AFTER:
-                    st["stuck"] = st["hang"] = True
-                    if not self._hang_logged:
-                        self._hang_logged = True
-                        self.log("the player's restart hangs: PicLock must be restarted")
-                self.status = st
-                return
-            self._recovering = None
-            self.v_playing = False
-            self.v_rate = 1.0
-            self.shown = None
-            self.settling = False
-
         key = (self.start_tc_text, rate.name)
         if key != self._start_key:
             try:
@@ -688,6 +674,31 @@ class SyncEngine:
         in_range = 0.0 <= target <= last_frame
         st["video_time"] = target
 
+        if self._recovering:
+            if self._recovering.is_alive():
+                # VLC is being restarted; the own picture does not wait for it
+                st["state"] = "PLAY" if snap.playing else "STOP"
+                st["lock"] = "SYNCING"
+                if not snap.playing and self.still is not None:
+                    want = min(max(target, 0.0), last_frame)
+                    want = math.floor(want / vfd + 1e-6) * vfd
+                    if self._own_picture(now, want, vfd, vfps) and self._own_right():
+                        st["lock"] = "LOCKED"
+                elif self.still is not None:
+                    self.still.hide()
+                if now - self._recover_t >= self.HANG_AFTER:
+                    st["stuck"] = st["hang"] = True
+                    if not self._hang_logged:
+                        self._hang_logged = True
+                        self.log("the player's restart hangs: PicLock must be restarted")
+                self.status = st
+                return
+            self._recovering = None
+            self.v_playing = False
+            self.v_rate = 1.0
+            self.shown = None
+            self.settling = False
+
         if p.ended():
             p.recover()
             self.v_playing = False
@@ -699,14 +710,21 @@ class SyncEngine:
             if self.kick_until is not None:     # Play came during a kick
                 self.kick_until = None
                 self.shown = None
-            self._reset_watch()
             if self.still and self.still.visible() and self._handover is None:
-                self._handover = (now + self.HANDOVER_MAX, p.pictures(), p.get_time())
+                if (self.shown is not None and self._still_n is not None and self.kick_until is None
+                        and abs(self.shown - self._still_n * vfd) < 0.5 * vfd and self._drawn()):
+                    self.still.hide()       # the player already rests on this frame
+                else:
+                    self._handover = (now + self.HANDOVER_MAX, p.pictures(), p.get_time())
+            self._reset_watch()
+            self._still_seen = (-1, 0.0)    # the wait for it starts again at the stop
             self._playing_step(now, target, vfd, st)
             if self._handover:
                 end, count, t = self._handover
                 drawn = p.pictures()
-                if now >= end or ((count is None or drawn is None or drawn > count) and p.get_time() != t):
+                # the count alone says a new picture is up; the time only without one
+                new = drawn > count if count is not None and drawn is not None else p.get_time() != t
+                if now >= end or new:
                     self.still.hide()
                     self._handover = None
             st["state"] = "PLAY"
@@ -723,15 +741,9 @@ class SyncEngine:
             # align to the start of a video frame (players show first frame >= time)
             want = math.floor(want / vfd + 1e-6) * vfd
             self._handover = None
-            own = self.still is not None and self.still.ready()
+            own = self._own_picture(now, want, vfd, vfps)
             resting = True
             if own:
-                n = int(want / vfd + 0.5)
-                if n != self._still_n:
-                    self._still_n, self._still_t = n, now
-                self.still.want(n)
-                if self.still.drawn == n:       # never uncover an old picture
-                    self.still.show()
                 resting = now - self._still_t >= self.STILL_REST
                 if not resting and self.shown is not None and abs(want - self.shown) > 0.5 * vfd:
                     self.nudges = []            # they were for the position left behind
@@ -767,7 +779,7 @@ class SyncEngine:
                 and self.kick_until is None and self._drawn() else "SYNCING"
             st["stuck"] = self.stuck_stage >= 3
             if own:     # what is on screen is the own picture, whatever VLC does
-                right = self.still.visible() and self.still.drawn == self._still_n
+                right = self._own_right()
                 st["lock"] = "LOCKED" if right else "SYNCING"
                 st["stuck"] = st["stuck"] and not right
             st["err_frames"] = 0.0 if st["lock"] == "LOCKED" else None
@@ -777,6 +789,36 @@ class SyncEngine:
         self._idle = (not snap.playing and not self.v_playing and st.get("lock") == "LOCKED"
                       and not self.nudges)
         self.status = st
+
+    # ---- PicLock's own stopped picture ------------------------------------
+    def _own_picture(self, now, want, vfd, vfps):
+        """Ask it for this position. True while it is the one to show."""
+        still = self.still
+        # its frame numbers are the file's, so both must count alike
+        if still is None or not still.ready() or abs(normalize_fps(still.fps) - vfps) > 0.01:
+            if still is not None:
+                still.hide()
+            return False
+        n = int(want / vfd + 0.5)
+        if n != self._still_n:
+            self._still_n, self._still_t = n, now
+        still.want(n)
+        drawn = still.drawn
+        if drawn == n or drawn != self._still_seen[0]:
+            self._still_seen = (drawn, now)
+        if drawn == n:
+            self._still_late = False
+            still.show()                    # never uncover an old picture
+        elif self._still_late or now - self._still_seen[1] >= self.STILL_LATE:
+            if not self._still_late:
+                self._still_late = True
+                self.log("own picture is late (frame %d wanted, %s drawn): showing VLC's" % (n, drawn))
+            still.hide()
+            return False
+        return True
+
+    def _own_right(self):
+        return self.still.visible() and self.still.drawn == self._still_n
 
     # ---- a player that stopped drawing ------------------------------------
     def _reset_watch(self):

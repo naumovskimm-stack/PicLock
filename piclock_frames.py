@@ -235,6 +235,7 @@ class StillPicture:
                     if path:
                         self._reader = FrameReader(path)
                         self.fps = self._reader.fps
+                        self.failed = None      # an error of the video before is over
                 if not self._reader or n is None or (n == have and not self._dirty):
                     self._report()
                     continue
@@ -247,11 +248,19 @@ class StillPicture:
                 self._draw(frame, conv)
                 if n != have:
                     self._stats.append((time.time(), (time.perf_counter() - t0) * 1000))
-                have = self.drawn = n
+                have = n
+                # the frame really drawn; past the last one, the last one counts
+                end = self._reader.count
+                self.drawn = n if end and n >= end and self._reader.at == end - 1 else self._reader.at
             except Exception as e:
                 self.failed = "%r" % e
                 self.log("own picture off for this video: %s" % self.failed)
                 self.hide()
+                if self._reader:
+                    try:
+                        self._reader.close()
+                    except Exception:
+                        pass
                 self._reader = None
 
     def _report(self):
