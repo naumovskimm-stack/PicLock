@@ -36,45 +36,76 @@ Get **PicLock.exe** from the [latest release](https://github.com/naumovskimm-sta
 It's a single file; put it anywhere and run it. Windows SmartScreen may warn about
 a new unsigned app: choose **More info > Run anyway**.
 
-## Install (once)
+## Setup (once)
 
-1. **VLC 3.x, 64-bit** from [videolan.org](https://www.videolan.org) (the 32-bit VLC will not work).
-2. **A MIDI port for the timecode**, one of:
-   - **PicLock's own port** (Windows 11 25H2 or newer, recommended): install Microsoft's
-     *Windows MIDI Services Transports* package from
-     [github.com/microsoft/MIDI/releases](https://github.com/microsoft/MIDI/releases)
-     (`Windows.MIDI.Services.Transports...-x64.exe`). PicLock then creates "PicLock MTC"
-     every time it starts and removes it when it closes. Start PicLock **before** Pro Tools,
-     which only looks for MIDI ports when it starts.
-   - **loopMIDI** (any Windows) from
-     [tobias-erichsen.de](https://www.tobias-erichsen.de/software/loopmidi.html): create a port
-     with "+", and tick "Autostart loopMIDI" in its tray menu.
+Pick your Windows:
 
-## Pro Tools setup (once)
+- **[Windows 11](#windows-11)** 25H2 or newer: PicLock makes its own MIDI ports.
+- **[Windows 10](#windows-10)** (and older Windows 11): you make the MIDI ports in loopMIDI.
 
-1. **Setup > Peripherals > Synchronization:** MTC Generator Port = **PicLock MTC** (or your loopMIDI port).
-2. **Setup > MIDI > MIDI Input Devices:** **untick** that port, so Pro Tools doesn't receive its own timecode.
-3. **Window > Transport:** show the Synchronization buttons and turn on **GEN MTC**.
-4. **Setup > Session:** check the timecode rate and session start.
-5. So the picture follows clicks and scrubbing while stopped:
-   **Setup > Peripherals > Machine Control > MIDI Machine Control:** enable, send to the same port
-   (leave MMC Remote off), and in **Preferences > Synchronization** turn on
-   *Machine Follows Edit Insertion/Scrub*.
-6. Keep Pro Tools **offline** (the clock button must not be blue; Ctrl+J), or play flashes and never starts.
+Both need **VLC 3.x, 64-bit** from [videolan.org](https://www.videolan.org) (the 32-bit VLC will not work).
 
-## Loop playback (once)
+## Windows 11
+
+**Install**
+
+1. Install VLC (64-bit).
+2. Install Microsoft's *Windows MIDI Services Transports* package
+   (`Windows.MIDI.Services.Transports...-x64.exe`) from
+   [github.com/microsoft/MIDI/releases](https://github.com/microsoft/MIDI/releases).
+3. Start PicLock **before** Pro Tools. It creates **PicLock MTC**, **PicLock HUI In** and **PicLock HUI Out**,
+   and Pro Tools only looks for MIDI ports when it starts.
+
+**Set up Pro Tools**
+
+1. **Setup > Peripherals > Synchronization:** MTC Generator Port = **PicLock MTC**.
+2. **Setup > MIDI > MIDI Input Devices:** **untick** PicLock MTC, so Pro Tools doesn't receive its own timecode.
+3. **Setup > Peripherals > Machine Control > MIDI Machine Control:** enable, send to **PicLock MTC**
+   (leave MMC Remote off).
+4. **Preferences > Synchronization:** turn on *Machine Follows Edit Insertion/Scrub*.
+5. **Setup > Peripherals > MIDI Controllers** (for loop playback): Type **HUI**,
+   Receive From **PicLock HUI In**, Send To **PicLock HUI Out**.
+6. **Window > Transport:** show the Synchronization buttons and turn on **GEN MTC**.
+7. **Setup > Session:** check the timecode rate and session start.
+8. Keep the main counter on **Timecode**, and Pro Tools **offline** (the clock button must not be blue; Ctrl+J).
+
+## Windows 10
+
+**Install**
+
+1. Install VLC (64-bit).
+2. Install **loopMIDI** from
+   [tobias-erichsen.de](https://www.tobias-erichsen.de/software/loopmidi.html).
+3. In loopMIDI, create three ports: type each name in **New port-name** and click **+**.
+   - `loopMIDI Port` (may already be there), for the timecode
+   - `PicLock HUI In`, for loop playback
+   - `PicLock HUI Out`, for loop playback
+
+   Type the two HUI names exactly like that.
+4. In loopMIDI's tray menu, tick **Autostart loopMIDI**.
+5. Start PicLock, then Pro Tools. If Pro Tools was already open, restart it so it sees the new ports.
+
+**Set up Pro Tools**
+
+1. **Setup > Peripherals > Synchronization:** MTC Generator Port = **loopMIDI Port**.
+2. **Setup > MIDI > MIDI Input Devices:** **untick** loopMIDI Port, so Pro Tools doesn't receive its own timecode.
+3. **Setup > Peripherals > Machine Control > MIDI Machine Control:** enable, send to **loopMIDI Port**
+   (leave MMC Remote off).
+4. **Preferences > Synchronization:** turn on *Machine Follows Edit Insertion/Scrub*.
+5. **Setup > Peripherals > MIDI Controllers** (for loop playback): Type **HUI**,
+   Receive From **PicLock HUI In**, Send To **PicLock HUI Out** (both under **Predefined**).
+6. **Window > Transport:** show the Synchronization buttons and turn on **GEN MTC**.
+7. **Setup > Session:** check the timecode rate and session start.
+8. Keep the main counter on **Timecode**, and Pro Tools **offline** (the clock button must not be blue; Ctrl+J).
+
+## Loop playback
 
 In loop playback Pro Tools jumps back, but the timecode it sends keeps counting. So that the picture loops too,
 PicLock also reads Pro Tools' main counter, by posing as a HUI mixing controller. It only answers Pro Tools'
-"are you there?"; it never presses a button or moves a fader. It needs PicLock's own MIDI ports (Windows MIDI
-Services), or two loopMIDI ports named **PicLock HUI Out** and **PicLock HUI In**.
+"are you there?"; it never presses a button or moves a fader.
 
-1. Start PicLock, then Pro Tools.
-2. **Setup > Peripherals > MIDI Controllers:** Type **HUI**, Receive From **PicLock HUI In**,
-   Send To **PicLock HUI Out**.
-3. Keep Pro Tools' main counter on **Timecode**.
-
-The bottom line says why when loops aren't being followed. The first jump back shows a moment late, and loops
+The bottom line says why when loops aren't being followed. On Windows 10, *"Windows MIDI Services isn't running"*
+next to *Loops* means the two HUI ports are missing in loopMIDI. The first jump back shows a moment late, and loops
 shorter than about 0.3 s aren't followed. While PicLock is closed, Pro Tools may say it can't communicate with
 the HUI; that is harmless.
 
