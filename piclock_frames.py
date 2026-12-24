@@ -28,8 +28,10 @@ class FrameReader:
         self.c = av.open(path)
         try:
             self.v = self.c.streams.video[0]
-            if self.v.codec_context.name != "dnxhd":
-                raise ValueError("not DNxHD (%s)" % self.v.codec_context.name)
+            # our small ffmpeg only knows DNxHD: for anything else there is no codec_context
+            name = getattr(self.v.codec_context, "name", "")
+            if name != "dnxhd":
+                raise ValueError("not DNxHD (%s)" % (name or "another format"))
             self.v.thread_type = "SLICE"
             self.fps = float(self.v.average_rate)
             self.tb = float(self.v.time_base)

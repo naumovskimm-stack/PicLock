@@ -5,7 +5,7 @@ a = Analysis(
     ['piclock.py'],
     pathex=[],
     binaries=[],
-    datas=[('PicLock.ico', '.'), ('splash_100.bin', '.'), ('splash_150.bin', '.'), ('splash_200.bin', '.'), ('Windows.Devices.Midi2.dll', '.')],
+    datas=[('PicLock.ico', '.'), ('splash_100.bin', '.'), ('splash_150.bin', '.'), ('splash_200.bin', '.'), ('Windows.Devices.Midi2.dll', '.'), ('THIRD_PARTY_NOTICES.md', '.'), ('vendor/FFMPEG-COPYING.LGPLv2.1.txt', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -25,6 +25,11 @@ a = Analysis(
 # startup much faster.
 UNUSED_TCL = ('_tcl_data/tzdata/', '_tcl_data/msgs/')
 a.datas = [d for d in a.datas if not d[0].replace('\\', '/').startswith(UNUSED_TCL)]
+
+# x264 and x265 are GPL: a public PicLock.exe must never contain them
+BAD = [n for n, _, _ in a.binaries + a.datas if 'x264' in n.lower() or 'x265' in n.lower()]
+if BAD:
+    raise SystemExit('GPL files in the build (use the av wheel in vendor): %s' % BAD)
 
 pyz = PYZ(a.pure)
 
