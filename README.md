@@ -13,7 +13,7 @@ audio; PicLock keeps the picture locked to it in VLC.
 - The picture loops when Pro Tools loop playback does.
 - Finds the session open in Pro Tools and loads its video from the session's `Video Files` folder.
 - Makes its own MIDI port, **PicLock MTC**, on Windows 11 with Windows MIDI Services, so no loopMIDI is needed.
-- **PicLock's own player (test)**: a tick box next to GPU decoding. When ticked, DNxHD videos play without VLC;
+- **PicLock's own player (test)**: a tick box next to Status bar under picture. When ticked, DNxHD videos play without VLC;
   other files still play in VLC, and the window says why. Off by default.
 - **Convert video…** turns any video into a Pro Tools-ready file: 1920×1080 DNxHD (36 at 23.976/24/25 fps,
   45/75/90 at higher rates), 16-bit 48 kHz PCM, .mov. A pop-up lets you keep the frame rate or change it, and

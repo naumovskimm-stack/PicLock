@@ -188,7 +188,7 @@ def find_vlc_dir():
 
 
 class VLCPlayer(PlayerBase):
-    def __init__(self, gpu_decoding=False):
+    def __init__(self):
         if IS_WIN:
             d = find_vlc_dir()
             if not d:
@@ -209,7 +209,7 @@ class VLCPlayer(PlayerBase):
                 "--no-snapshot-preview", "--no-mouse-events", "--no-keyboard-events",
                 "--no-sub-autodetect-file", "--no-spu", "--file-caching=150",
                 "--no-media-library", "--no-interact"]
-        args.append("--avcodec-hw=any" if gpu_decoding else "--avcodec-hw=none")
+        args.append("--avcodec-hw=none")        # decode on the processor, not the graphics card
         self.inst = vlc.Instance(args)
         if self.inst is None:
             raise RuntimeError("VLC failed to start (libvlc Instance is None).")
@@ -371,7 +371,6 @@ DEFAULTS = {
     "monitor": -1,
     "fullscreen": True,
     "status_bar": True,
-    "gpu_decoding": False,
     "own_player": False,     # test: play DNxHD without VLC
     "last_video": "",
     "video_folder": "",
@@ -628,7 +627,7 @@ class App:
         self.video_win.update_idletasks()
         self._build_own_player()
         try:
-            self.vlc = VLCPlayer(gpu_decoding=self.cfg.get("gpu_decoding", False))
+            self.vlc = VLCPlayer()
             self.vlc.set_window(self.vlc_frame.winfo_id())
         except Exception as e:
             log(traceback.format_exc())
@@ -705,13 +704,23 @@ class App:
         self.vlc_frame.place(x=0, y=0, relwidth=1, relheight=1)
         for wid in (w, self.video_frame, self.vlc_frame, bar, self.sb_state, self.sb_tc, self.sb_info):
             wid.bind("<Button-3>", self._video_menu)
-        w.bind("<Double-Button-1>", self._video_double_click)    # its children's clicks arrive here too
+        self._first_click = None
+        w.bind("<Button-1>", self._video_click)    # its children's clicks arrive here too
 
-    def _video_double_click(self, event):
-        """Double-click on the picture: fullscreen and half size, back and forth."""
+    def _video_click(self, event):
+        """Double-click on the picture: fullscreen and half size, back and forth.
+        Paired here: Tk's own double-click also fires for every further click of a quick run."""
         if self._pickers or event.widget not in (self.video_win, self.video_frame, self.vlc_frame):
             return
-        self.set_video_size("half" if self._video_fs else "full")
+        first, self._first_click = self._first_click, (event.time, event.x_root, event.y_root)
+        limit = 500
+        if IS_WIN:
+            import ctypes
+            limit = ctypes.windll.user32.GetDoubleClickTime()
+        if first and 0 <= event.time - first[0] <= limit and \
+                abs(event.x_root - first[1]) <= 5 and abs(event.y_root - first[2]) <= 5:
+            self._first_click = None             # the pair is used up: the next click starts fresh
+            self.set_video_size("half" if self._video_fs else "full")
 
     def _refresh_monitors(self):
         """Screens can be added, removed or resized while PicLock runs: read them
@@ -1056,10 +1065,6 @@ class App:
         ttk.Checkbutton(f, text="Status bar under picture", variable=self.statusbar_var,
                         style="Card.TCheckbutton",
                         command=self.toggle_status_bar).pack(side="left", padx=(18, 0))
-        self.gpu_var = tk.BooleanVar(value=self.cfg.get("gpu_decoding", False))
-        ttk.Checkbutton(f, text="GPU decoding (restart)", variable=self.gpu_var, style="Card.TCheckbutton",
-                        command=lambda: self.cfg.__setitem__("gpu_decoding", self.gpu_var.get())
-                        ).pack(side="left", padx=(18, 0))
         self.own_var = tk.BooleanVar(value=self.cfg.get("own_player", False))
         self.own_box = ttk.Checkbutton(f, text="PicLock's own player (test)", variable=self.own_var,
                                        style="Card.TCheckbutton", command=self.toggle_own_player)
