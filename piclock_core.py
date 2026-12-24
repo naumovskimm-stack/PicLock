@@ -507,6 +507,9 @@ class MTCReceiver:
 # --------------------------------------------------------------------------
 
 class PlayerBase:
+    exact = False       # True: a clock of PicLock's own, so seeks and speed take effect at once
+    problem = ""        # why the player is not showing the right picture, if it knows
+    drawn = None        # an exact player's frame number really on screen
     def is_loaded(self): return False
     def length(self): return 0.0          # seconds (0 = unknown)
     def fps(self): return 0.0             # video frame rate (0 = unknown)
@@ -527,6 +530,7 @@ class PlayerBase:
 
 class SyncEngine:
     HARD_SEEK = 0.30        # s of error while playing -> jump instead of speed up
+    EXACT_SEEK = 0.10       # the same for an exact player, where a jump costs nothing
     CORRECT_TIME = 0.5      # s over which a small error is removed by speed change
     MAX_RATE_DEV = 0.12     # max speed change for small errors (12 %)
     MAX_RATE_DEV_BIG = 0.25 # max speed change when more than 2 frames off
@@ -662,6 +666,7 @@ class SyncEngine:
         if now is None:
             now = time.perf_counter()
         p = self.player
+        exact = p.exact
         snap = self.mtc.snapshot(now)
         loaded = p.is_loaded()
         vfps = normalize_fps(p.fps()) if loaded else 0.0
@@ -679,6 +684,7 @@ class SyncEngine:
             "speed": self.v_rate,
             "state": "",
             "lock": "",
+            "problem": p.problem,
         }
 
         self._idle = True
@@ -787,13 +793,13 @@ class SyncEngine:
             if self.kick_until is not None:
                 self._kicking(now, want, vfd)
             elif self.shown is None or abs(want - self.shown) > 0.5 * vfd:
-                if resting and now - self.last_seek >= self.SCRUB_SEEK_GAP:
+                if resting and (exact or now - self.last_seek >= self.SCRUB_SEEK_GAP):
                     # aim at the middle of the frame: a frame start like
                     # 47.041666 s must not round down into the previous frame
                     p.seek(want + 0.5 * vfd)
                     self.shown = want
                     self.last_seek = now
-                    self.nudges = [now + t for t in self.NUDGE_AFTER]
+                    self.nudges = [] if exact else [now + t for t in self.NUDGE_AFTER]
                     self._watch_seek(now, want)
             elif self.nudges and now >= self.nudges[0]:
                 self.nudges.pop(0)
@@ -814,6 +820,8 @@ class SyncEngine:
             st["lock"] = "LOCKED" if self.shown is not None and abs(want - self.shown) <= 0.5 * vfd \
                 and self.kick_until is None and self._drawn() else "SYNCING"
             st["stuck"] = self.stuck_stage >= 3
+            if exact and (p.problem or p.drawn != int(want / vfd + 0.5)):
+                st["lock"] = "SYNCING"
             if own:     # what is on screen is the own picture, whatever VLC does
                 right = self._own_right()
                 st["lock"] = "LOCKED" if right else "SYNCING"
@@ -992,10 +1000,12 @@ class SyncEngine:
             p.set_rate(speed)
             self.v_rate = speed
             self.last_rate_change = now
+        lead = 0.0 if p.exact else self.seek_lead * speed
+        hard = self.EXACT_SEEK if p.exact else self.HARD_SEEK
         if not self.v_playing:
             # transport started: we are normally already parked on the right frame
-            if self.shown is None or abs(self.shown - target) > 2 * vfd:
-                p.seek(target + self.seek_lead * speed)
+            if p.exact or self.shown is None or abs(self.shown - target) > 2 * vfd:
+                p.seek(target + lead)
             p.play()
             self.v_playing = True
             self.shown = None
@@ -1003,6 +1013,7 @@ class SyncEngine:
             self._estimate(now)
             self.rep_changed = now
             self._begin_settle(now, learn=False)
+            self.settling = not p.exact
             st["lock"] = "SYNCING"
             return
 
@@ -1027,13 +1038,16 @@ class SyncEngine:
         self.err_f += 0.12 * (err - self.err_f)
         st["err_frames"] = self.err_f / vfd
 
-        if abs(err) > self.HARD_SEEK and abs(self.err_f) > self.HARD_SEEK * 0.5:
+        if abs(err) > hard and abs(self.err_f) > hard * 0.5:
             if self.v_rate != speed:
                 p.set_rate(speed)
                 self.v_rate = speed
-            p.seek(target + self.seek_lead * speed)
+            p.seek(target + lead)
             self.last_seek = now
-            self._begin_settle(now, learn=True)
+            if p.exact:
+                self.err_f = 0.0
+            else:
+                self._begin_settle(now, learn=True)
             st["lock"] = "SYNCING"
             return
 
@@ -1050,3 +1064,6 @@ class SyncEngine:
                 self.v_rate = want_rate
                 self.last_rate_change = now
         st["lock"] = "LOCKED" if abs(self.err_f) < 1.0 * vfd else "SYNCING"
+        # an exact player says which frame is up: a frozen picture is never LOCKED
+        if p.exact and (p.problem or p.drawn is None or abs(p.drawn - target / vfd) > 2.0):
+            st["lock"] = "SYNCING"

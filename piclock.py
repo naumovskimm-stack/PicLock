@@ -369,6 +369,7 @@ DEFAULTS = {
     "fullscreen": True,
     "status_bar": True,
     "gpu_decoding": False,
+    "own_player": False,     # test: play DNxHD without VLC
     "last_video": "",
     "video_folder": "",
     "start_tc_default": "01:00:00:00",
@@ -610,15 +611,22 @@ class App:
         self._build_controls()
         win_dark_titlebar(root)
 
-        # VLC
+        # VLC, and PicLock's own player beside it
+        self.vlc = None
+        self._vlc_error = ""
+        self._player_note = ""       # which player shows the loaded video, and why
+        self.video_win.update_idletasks()
+        self._build_own_player()
         try:
-            self.player = VLCPlayer(gpu_decoding=self.cfg.get("gpu_decoding", False))
-            self.video_win.update_idletasks()
-            self.player.set_window(self.vlc_frame.winfo_id())
+            self.vlc = VLCPlayer(gpu_decoding=self.cfg.get("gpu_decoding", False))
+            self.vlc.set_window(self.vlc_frame.winfo_id())
         except Exception as e:
             log(traceback.format_exc())
-            self._error(str(e))
-            self.player = PlayerBase()
+            self._vlc_error = str(e)
+            self.vlc = None
+            if not (self.own and self.cfg.get("own_player")):
+                self._error(str(e))
+        self.player = self.vlc or PlayerBase()
 
         self.engine = SyncEngine(self.mtc, self.player)
         self.engine.log = log
@@ -688,9 +696,26 @@ class App:
         for wid in (w, self.video_frame, self.vlc_frame, bar, self.sb_state, self.sb_tc, self.sb_info):
             wid.bind("<Button-3>", self._video_menu)
 
+    def _build_own_player(self):
+        """The player that does without VLC. Its window is made here, on Tk's thread."""
+        self.own = None
+        if not IS_WIN:
+            return
+        try:
+            import piclock_play
+            f = self.video_frame
+            f.update_idletasks()
+            own = piclock_play.OwnPlayer(f.winfo_id(), f.winfo_width(), f.winfo_height(), log)
+        except Exception:
+            log("PicLock's own player not available:\n" + traceback.format_exc())
+            return
+        f.bind("<Configure>", lambda e: own.resize(e.width, e.height), add="+")
+        self.own = own
+
     def _build_still(self):
         """PicLock's own picture while stopped. Without it VLC shows it, as before."""
-        if not (IS_WIN and isinstance(self.player, VLCPlayer)):
+        self.still = None
+        if not (IS_WIN and self.vlc):
             return
         try:
             import piclock_frames
@@ -701,7 +726,7 @@ class App:
             log("own stopped picture not available:\n" + traceback.format_exc())
             return
         f.bind("<Configure>", lambda e: still.resize(e.width, e.height), add="+")
-        self.engine.still = still
+        self.still = self.engine.still = still
 
     def _video_menu(self, event):
         if self._pickers:     # a size change now would cover the open picker
@@ -1002,6 +1027,10 @@ class App:
         ttk.Checkbutton(f, text="GPU decoding (restart)", variable=self.gpu_var, style="Card.TCheckbutton",
                         command=lambda: self.cfg.__setitem__("gpu_decoding", self.gpu_var.get())
                         ).pack(side="left", padx=(18, 0))
+        self.own_var = tk.BooleanVar(value=self.cfg.get("own_player", False))
+        self.own_box = ttk.Checkbutton(f, text="PicLock's own player (test)", variable=self.own_var,
+                                       style="Card.TCheckbutton", command=self.toggle_own_player)
+        self.own_box.pack(side="left", padx=(18, 0))
 
         ttk.Label(g, text="Videos", style="Card.TLabel").grid(row=3, column=0, sticky="nw",
                                                               padx=(0, 12), pady=5)
@@ -1361,7 +1390,7 @@ class App:
     def _pt_result(self, r):
         self._pt_scanning = False
         first, self._pt_first = self._pt_first, False
-        can_load = isinstance(self.player, VLCPlayer) and not self.loading
+        can_load = bool(self.vlc or self.own) and not self.loading
         if r:
             self._pt_last = r
         session = piclock_pt.last_scan["session"]
@@ -2203,11 +2232,13 @@ class App:
             self.load_video(path)
 
     def load_video(self, path, from_pt=None):
-        if self.loading or not isinstance(self.player, VLCPlayer):
+        if self.loading or not (self.vlc or self.own):
             return
         self._load_from_pt = from_pt
         self.loading = True
         self.open_btn.state(["disabled"])
+        self.own_box.state(["disabled"])
+        use_own = bool(self.own and self.cfg.get("own_player"))
         self.file_label.config(text="Loading %s …" % os.path.basename(path))
         self.vinfo.config(text="")
         path = os.path.normpath(path)
@@ -2227,12 +2258,7 @@ class App:
                         raise RuntimeError("Video player hangs: restart PicLock")
                     if start:       # the new video never runs on the old one's start
                         self.engine.start_tc_text = start
-                    if self.engine.still:
-                        self.engine.still.open(None)
-                    self.player.load(path)
-                    self.engine.reset()
-                    if self.engine.still:       # it says in the log why, if it can't
-                        self.engine.still.open(path)
+                    self._open_in_player(path, use_own)
                 self.engine.wake()
             except Exception as e:
                 log(traceback.format_exc())
@@ -2241,9 +2267,51 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _open_in_player(self, path, use_own):
+        """Load it into the own player if wanted and possible, else into VLC. Only
+        one of them holds the file. Called with the engine's lock held."""
+        if self.still:
+            self.still.open(None)
+        why = ""
+        player = None
+        if use_own:
+            if self.vlc and self.vlc.is_loaded():
+                self.vlc.unload()
+            try:
+                sys.setswitchinterval(0.0005)   # or other work in PicLock makes it stutter
+                self.own.load(path)
+                player = self.own
+            except Exception as e:
+                log("own player cannot open it:\n" + traceback.format_exc())
+                why = "not DNxHD" if "not DNxHD" in str(e) else str(e)
+        if player is None:
+            sys.setswitchinterval(0.005)
+            if self.own:
+                self.own.unload()
+            if not self.vlc:
+                raise RuntimeError(self._vlc_error or "VLC is not available")
+            self.vlc.load(path)
+            player = self.vlc
+        self.player = self.engine.player = player
+        self.engine.still = self.still if player is self.vlc else None
+        self.engine.reset()
+        if self.engine.still:       # it says in the log why, if it can't
+            self.engine.still.open(path)
+        self._player_note = "own player" if player is self.own else \
+            "VLC plays this file: %s" % why if why else "VLC"
+        log("player: %s for %s" % (self._player_note, os.path.basename(path)))
+
+    def toggle_own_player(self):
+        self.cfg["own_player"] = bool(self.own_var.get())
+        save_settings(self.cfg)
+        log("own player %s" % ("on" if self.cfg["own_player"] else "off"))
+        if self._current_video and os.path.isfile(self._current_video):
+            self.load_video(self._current_video, from_pt=self._load_from_pt)
+
     def _loaded(self, path, err):
         self.loading = False
         self.open_btn.state(["!disabled"])
+        self.own_box.state(["!disabled"])
         if err:
             self.file_label.config(text="(none)")
             self._bad.add(path)
@@ -2258,7 +2326,7 @@ class App:
         info = "%s fps  ·  %d:%02d" % (("%.3f" % fps).rstrip("0").rstrip("."), L // 60, L % 60)
         if self._load_from_pt:
             info += "  ·  from Pro Tools session %s" % self._load_from_pt
-        self.vinfo.config(text=info)
+        self.vinfo.config(text=info + "  ·  " + self._player_note)
         self.cfg["last_video"] = path
         if self._session:
             self._last_by_session[os.path.normcase(self._session)] = path
@@ -2431,13 +2499,15 @@ class App:
         self._show(self.sb_tc, text=tc)
         sb_key = lock if show_lock else state
         self._show_pill(self.sb_state, "● " + (sb_key or "—"), sb_key)
-        self._show(self.sb_info, text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
-                                 (name, st.get("rate", "-"), off, err_txt))
+        self._show(self.sb_info, text="%s   |   %s   |   %s fps   |   offset %+g ms   |   sync %s" %
+                                 (name, self._player_note or "VLC", st.get("rate", "-"), off, err_txt))
         loops = self._loop_text()
         stuck = ""
         if st.get("stuck"):
             stuck = loops = "Video player hangs: restart PicLock" if st.get("hang") else \
                 "Picture stuck: press Play in Pro Tools"
+        if st.get("problem"):
+            stuck = loops = st["problem"]
         self._wrap_footer()     # the link's own text changes its width
         self._show(self.detail, text=stuck or self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
                    "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
@@ -2453,16 +2523,18 @@ class App:
                 w.withdraw()
             self.engine.stop()
             idle = self.engine.wait_recover(1.0)
-            if self.engine.still:
-                self.engine.still.close()
+            if self.still:
+                self.still.close()
             # MIDI inputs are not closed: closing one while a message arrives can
             # freeze PicLock. main() ends the process, and Windows closes them.
             # The "PicLock MTC" port is left in place on purpose: Pro Tools only looks
             # for MIDI ports when it starts, so removing it would cut Pro Tools off
             # until it restarts. The next PicLock takes the same port over; Windows
             # removes it on restart.
-            if isinstance(self.player, VLCPlayer) and idle:
-                self.player.unload()
+            if self.own:
+                self.own.close()
+            if self.vlc and idle:
+                self.vlc.unload()
         except Exception:
             log(traceback.format_exc())
         self.root.destroy()

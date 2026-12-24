@@ -101,7 +101,9 @@ def _api():
     return u, g
 
 
-class StillPicture:
+class PictureWindow:
+    """A child window that shows one picture with black bars around it. The mouse
+    goes through it. Create it, resize it and destroy it on the window's thread."""
     _proc = None            # one window procedure for every instance, kept alive
     _windows = {}
 
@@ -114,19 +116,97 @@ class StillPicture:
                                            parent, None, None, None)
         if not self.hwnd:
             raise OSError("could not create the picture window")
-        StillPicture._windows[self.hwnd] = self
+        PictureWindow._windows[self.hwnd] = self
         self.size = (max(1, width), max(1, height))
+        self._lock = threading.Lock()   # guards the picture bytes
+        self._bits = None               # (bytes, header, x, y, w, h)
+        self._shown = False
+
+    def show(self):
+        if not self._shown:
+            self._shown = True
+            self.u.SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_KEEP | 0x4000 | 0x0040)  # async, show, on top
+
+    def hide(self):
+        if self._shown:
+            self._shown = False
+            self.u.ShowWindowAsync(self.hwnd, 0)
+
+    def visible(self):
+        return self._shown
+
+    def resize(self, width, height):
+        self.size = (max(1, width), max(1, height))
+        self.u.SetWindowPos(self.hwnd, None, 0, 0, self.size[0], self.size[1], 0x0002 | 0x0010 | 0x0004)
+        self._resized()
+
+    def _resized(self):
+        pass
+
+    def destroy(self):
+        PictureWindow._windows.pop(self.hwnd, None)
+        self.u.DestroyWindow(self.hwnd)
+
+    def _register(self):
+        if PictureWindow._proc:
+            return
+        u = self.u
+
+        def proc(hwnd, msg, wp, lp):
+            if msg == WM_ERASEBKGND:
+                return 1
+            if msg == WM_NCHITTEST:
+                return -1               # the mouse goes to what is underneath
+            if msg == WM_PAINT:
+                ps = _PAINTSTRUCT()
+                dc = u.BeginPaint(hwnd, ctypes.byref(ps))
+                me = PictureWindow._windows.get(hwnd)
+                if me:
+                    me._paint(dc)
+                u.EndPaint(hwnd, ctypes.byref(ps))
+                return 0
+            return u.DefWindowProcW(hwnd, msg, wp, lp)
+
+        PictureWindow._proc = _WNDPROC(proc)
+        cls = _WNDCLASS(0, PictureWindow._proc, 0, 0, None, None, None, None, None, CLASS_NAME)
+        u.RegisterClassW(ctypes.byref(cls))
+
+    def _paint(self, dc):
+        with self._lock:
+            bits = self._bits
+            W, H = self.size
+        if not bits:
+            self.g.PatBlt(dc, 0, 0, W, H, 0x42)                 # black
+            return
+        data, head, x, y, pw, ph = bits
+        for r in ((0, 0, W, y), (0, y + ph, W, H - y - ph), (0, y, x, ph), (x + pw, y, W - x - pw, ph)):
+            if r[2] > 0 and r[3] > 0:
+                self.g.PatBlt(dc, *r, 0x42)
+        self.g.SetDIBitsToDevice(dc, x, y, pw, ph, 0, 0, 0, ph, data, ctypes.byref(head), 0)
+
+
+def scale(frame, conv, size):
+    """The frame fitted into size: (bytes, header, x, y, width, height)."""
+    W, H = size
+    k = min(W / frame.width, H / frame.height)
+    pw, ph = max(2, int(frame.width * k) & ~1), max(2, int(frame.height * k) & ~1)
+    out = conv.reformat(frame, pw, ph, "bgra", src_colorspace="ITU709", interpolation="FAST_BILINEAR")
+    plane = out.planes[0]
+    head = _BITMAPINFOHEADER(40, plane.line_size // 4, -ph, 1, 32)
+    return bytes(plane), head, (W - pw) // 2, (H - ph) // 2, pw, ph
+
+
+class StillPicture(PictureWindow):
+    def __init__(self, parent, width, height, log=lambda msg: None):
+        super().__init__(parent, width, height, log)
         self.drawn = None               # number of the frame really on screen
         self.failed = None              # why the reader gave up, if it did
         self.fps = 0.0
-        self._lock = threading.Lock()   # guards the slot and the picture bytes
         self._wake = threading.Event()
         self._reader = None
         self._open = None               # path to open next; "" = close
         self._want = None
-        self._bits = None               # (bytes, header, x, y, w, h)
         self._dirty = False
-        self._shown = False
         self._on = True
         self._stats = []
         self._thread = threading.Thread(target=self._run, name="still", daemon=True)
@@ -153,23 +233,8 @@ class StillPicture:
             self._want = n
         self._wake.set()
 
-    def show(self):
-        if not self._shown:
-            self._shown = True
-            self.u.SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_KEEP | 0x4000 | 0x0040)  # async, show, on top
-
-    def hide(self):
-        if self._shown:
-            self._shown = False
-            self.u.ShowWindowAsync(self.hwnd, 0)
-
-    def visible(self):
-        return self._shown
-
     # ---- called from the window's thread ----------------------------------
-    def resize(self, width, height):
-        self.size = (max(1, width), max(1, height))
-        self.u.SetWindowPos(self.hwnd, None, 0, 0, self.size[0], self.size[1], 0x0002 | 0x0010 | 0x0004)
+    def _resized(self):
         self._dirty = True
         self._wake.set()
 
@@ -177,45 +242,7 @@ class StillPicture:
         self._on = False
         self._wake.set()
         self._thread.join(timeout)
-        StillPicture._windows.pop(self.hwnd, None)
-        self.u.DestroyWindow(self.hwnd)
-
-    def _register(self):
-        if StillPicture._proc:
-            return
-        u = self.u
-
-        def proc(hwnd, msg, wp, lp):
-            if msg == WM_ERASEBKGND:
-                return 1
-            if msg == WM_NCHITTEST:
-                return -1               # the mouse goes to what is underneath
-            if msg == WM_PAINT:
-                ps = _PAINTSTRUCT()
-                dc = u.BeginPaint(hwnd, ctypes.byref(ps))
-                me = StillPicture._windows.get(hwnd)
-                if me:
-                    me._paint(dc)
-                u.EndPaint(hwnd, ctypes.byref(ps))
-                return 0
-            return u.DefWindowProcW(hwnd, msg, wp, lp)
-
-        StillPicture._proc = _WNDPROC(proc)
-        cls = _WNDCLASS(0, StillPicture._proc, 0, 0, None, None, None, None, None, CLASS_NAME)
-        u.RegisterClassW(ctypes.byref(cls))
-
-    def _paint(self, dc):
-        with self._lock:
-            bits = self._bits
-            W, H = self.size
-        if not bits:
-            self.g.PatBlt(dc, 0, 0, W, H, 0x42)                 # black
-            return
-        data, head, x, y, pw, ph = bits
-        for r in ((0, 0, W, y), (0, y + ph, W, H - y - ph), (0, y, x, ph), (x + pw, y, W - x - pw, ph)):
-            if r[2] > 0 and r[3] > 0:
-                self.g.PatBlt(dc, *r, 0x42)
-        self.g.SetDIBitsToDevice(dc, x, y, pw, ph, 0, 0, 0, ph, data, ctypes.byref(head), 0)
+        self.destroy()
 
     # ---- worker thread ----------------------------------------------------
     def _run(self):
@@ -274,14 +301,9 @@ class StillPicture:
             self._stats = []
 
     def _draw(self, frame, conv):
-        W, H = self.size
-        k = min(W / frame.width, H / frame.height)
-        pw, ph = max(2, int(frame.width * k) & ~1), max(2, int(frame.height * k) & ~1)
-        out = conv.reformat(frame, pw, ph, "bgra", src_colorspace="ITU709", interpolation="FAST_BILINEAR")
-        plane = out.planes[0]
-        head = _BITMAPINFOHEADER(40, plane.line_size // 4, -ph, 1, 32)
+        bits = scale(frame, conv, self.size)
         with self._lock:
-            self._bits = (bytes(plane), head, (W - pw) // 2, (H - ph) // 2, pw, ph)
+            self._bits = bits
         dc = self.u.GetDC(self.hwnd)
         try:
             self._paint(dc)
