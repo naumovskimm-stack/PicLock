@@ -591,6 +591,8 @@ class App:
         self._last_by_session = {}    # session -> video last loaded in it, this run
         self._add_queue = []          # (session, file) dropped or added, not yet in the list
         self._add_waiting = False
+        self._add_total = 0           # videos in the batch being added, 0 = none
+        self._add_failed = []         # "name (why)" of those in it that didn't make it
         self._picking = False         # the Convert video window is open
         self._want = None             # (video, since) the timecode asks for
         self._held = None             # (timecode's video,) when one was opened by hand
@@ -1583,9 +1585,12 @@ class App:
             if folder:
                 self._auto_done.add(os.path.normcase(folder))
 
-        def give_up(why):
+        def give_up(why, short):
             done()
-            self._auto_say(why)
+            if add_to:
+                self._add_fail(src, short)
+            else:
+                self._auto_say(why)
         ff = piclock_convert.find_ffmpeg()
         if not ff:
             log("startup check: ffmpeg not found, offering to download it")
@@ -1593,7 +1598,8 @@ class App:
             self._offering = True
             try:
                 self._ffmpeg_offer(then=lambda: self._auto_start(folder, src, add_to), lead="%s needs converting. " % name,
-                                   fail=lambda: give_up("%s wasn't converted: ffmpeg is missing" % name))
+                                   fail=lambda: give_up("%s wasn't converted: ffmpeg is missing" % name,
+                                                        "ffmpeg is missing"))
             finally:
                 self._offering = False
             return
@@ -1605,7 +1611,7 @@ class App:
                 info = piclock_convert.probe(ff[1], src)
             except Exception as e:
                 log("probe %s: %r" % (src, e))
-                self.root.after(0, lambda: give_up("Can't read %s, so it wasn't converted" % name))
+                self.root.after(0, lambda: give_up("Can't read %s, so it wasn't converted" % name, "can't be read"))
                 return
             self.root.after(0, lambda: self._auto_convert(ff[0], src, dst, info, session, bool(add_to), done))
         threading.Thread(target=work, daemon=True).start()
@@ -1615,8 +1621,11 @@ class App:
             self.root.after(1000, self._auto_convert, ffmpeg, src, dst, info, session, added, done)
             return
         done()
-        self._auto_say("")
+        if not added:               # for added videos the failures so far must stay
+            self._auto_say("")
         if os.path.exists(dst):
+            if added:
+                self._add_fail(src, "%s already exists" % os.path.basename(dst))
             return
         # the file's own frame rate (else the nearest standard one) decides the DNxHD format
         rate = info["rate"] or piclock_convert.nearest_rate(info["fps"])
@@ -1702,16 +1711,18 @@ class App:
 
     def add_videos_dialog(self):
         for path in self._pick(filedialog.askopenfilenames, title="Add videos", filetypes=self.VIDEO_TYPES):
+            self._add_count()
             self._add_queue.append((self._session, os.path.normpath(path)))
         self._add_next()
 
     def _on_drop(self, event):
         for path in self.root.tk.splitlist(event.data):
             path = os.path.normpath(path)
+            self._add_count()
             if os.path.isfile(path) and path.lower().endswith(piclock_pt.VIDEO_EXT):
                 self._add_queue.append((self._session, path))
             else:
-                self._auto_say("%s isn't a video, so it wasn't added" % os.path.basename(path), 30)
+                self._add_fail(path, "isn't a video")
         self.root.after(50, self._add_next)    # let Explorer finish the drop first
         return event.action
 
@@ -1734,17 +1745,52 @@ class App:
             dst = os.path.join(folder, "%s %d.mov" % (stem, n))
         return dst, False
 
+    def _add_count(self):
+        if not self._add_total:         # a new batch: the last one's report is old news
+            self._add_failed = []
+            self._auto_say("")
+        self._add_total += 1
+
+    def _add_fail(self, path, why):
+        log("not added: %s (%s)" % (path, why))
+        self._add_failed.append("%s (%s)" % (os.path.basename(path), why))
+
+    def _add_report(self):
+        """The batch is done: say what didn't make it, and leave that on screen."""
+        failed, total = self._add_failed, self._add_total
+        self._add_failed, self._add_total = [], 0
+        if failed:
+            more = " and %d more, see log.txt" % (len(failed) - 3) if len(failed) > 3 else ""
+            self._auto_say("%d of %d not added: %s%s" % (len(failed), total, ", ".join(failed[:3]), more))
+
+    def _add_later(self):
+        if not self._add_waiting:
+            self._add_waiting = True
+            self.root.after(1000, self._add_retry)
+
     def _add_next(self):
         """Add the waiting videos one by one; all but .mov files are converted first."""
-        while self._add_queue:
+        while self._add_queue or self._add_total:
             if self._auto_busy or self._conv_cancel or self._offering or self._picking:
-                if not self._add_waiting:
-                    self._add_waiting = True
-                    self.root.after(1000, self._add_retry)
+                self._add_later()
                 return
-            session, src = self._add_queue.pop(0)
+            if not self._add_queue:
+                self._add_report()
+                return
+            # a file still being copied or exported would come out cut short: the others go first
+            ready = next((i for i, (_, p) in enumerate(self._add_queue) if not piclock_pt.being_written(p)), None)
+            if ready is None:
+                self._auto_say("Waiting: %s is still being copied" % os.path.basename(self._add_queue[0][1]))
+                self._add_later()
+                return
+            if self._auto_msg.startswith("Waiting:"):
+                self._auto_say("")
+            session, src = self._add_queue.pop(ready)
             if session != self._session:
-                log("not added, another session is open now: %s" % src)
+                self._add_fail(src, "another session was opened")
+                continue
+            if not os.path.isfile(src):
+                self._add_fail(src, "is missing")
                 continue
             self._chose = True
             self._auto_busy = True
@@ -1753,6 +1799,7 @@ class App:
                     dst, done = self._converted_path(src)
                 except OSError as e:
                     log("add %s: %r" % (src, e))
+                    self._add_fail(src, "can't be read")
                     self._auto_busy = False
                     continue
                 if not done:
@@ -2094,6 +2141,8 @@ class App:
         try:
             os.makedirs(os.path.dirname(o["dst"]), exist_ok=True)
         except OSError as e:
+            if o.get("added"):
+                self._add_fail(o["auto"], "can't save the converted copy")
             self._dialog("Can't save there", note=str(e), warn=True)
             return
         self._conv_cancel = threading.Event()
@@ -2130,7 +2179,10 @@ class App:
             self._update_status = ""
             if err:
                 self._auto_decline(o["auto"])
-                self._auto_say("%s wasn't converted: %s" % (os.path.basename(o["auto"]), err))
+                if o["added"]:
+                    self._add_fail(o["auto"], "cancelled" if err == "cancelled" else "conversion failed: %s" % err)
+                else:
+                    self._auto_say("%s wasn't converted: %s" % (os.path.basename(o["auto"]), err))
         self.conv_btn.config(text="Convert video…")
         if o.get("auto"):
             self.root.after(100, self._add_next)
