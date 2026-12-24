@@ -482,6 +482,8 @@ class PlayerBase:
     def set_rate(self, rate): pass
     def ended(self): return False         # reached end of file / unusable
     def recover(self): pass               # make it seekable again (paused)
+    def pictures(self): return None       # pictures drawn so far; None = unknown
+    def state(self): return None          # the player's own state, for the log
 
 
 # --------------------------------------------------------------------------
@@ -500,6 +502,13 @@ class SyncEngine:
     # that one can be ignored too, so there are two.
     NUDGE_AFTER = (0.15, 0.6)   # s after the last seek while stopped
     NUDGE = 0.005           # s; stays inside the frame up to 100 fps
+    # A paused VLC can stop drawing while it still takes seeks. Its count of
+    # drawn pictures not rising is the sign: unpause it briefly, and if that
+    # doesn't help, restart it.
+    CHECK_AFTER = 0.3       # s after the last nudge before the count must have risen
+    BURST_SEEKS = 8         # while scrubbing: this many seeks ...
+    BURST_TIME = 0.5        # ... over at least this long without a picture
+    KICK_MAX = 0.5          # s to wait for a picture while unpaused
 
     def __init__(self, mtc, player):
         self.mtc = mtc
@@ -513,13 +522,24 @@ class SyncEngine:
         self._thread = None
         self._running = False
         self._idle = False
+        self._recovering = None      # thread restarting a stuck player
+        self.log = lambda msg: None
         self._start_key = None      # (start TC text, rate) -> parsed seconds, parsed once
         self._start_val = None
         self.reset()
 
     # ---- control ---------------------------------------------------------
+    def wait_recover(self):
+        """Before the video changes: let a restart of the player finish."""
+        with self.lock:
+            if self._recovering:
+                self._recovering.join(timeout=6.0)
+                self._recovering = None
+
     def reset(self):
         with self.lock:
+            self.wait_recover()
+            self._reset_watch()
             self.v_playing = False
             self.v_rate = 1.0
             self.shown = None           # video time shown while paused
@@ -608,6 +628,18 @@ class SyncEngine:
             return
         self._idle = False
 
+        if self._recovering:
+            if self._recovering.is_alive():
+                st["state"] = "STOP"
+                st["lock"] = "SYNCING"
+                self.status = st
+                return
+            self._recovering = None
+            self.v_playing = False
+            self.v_rate = 1.0
+            self.shown = None
+            self.settling = False
+
         key = (self.start_tc_text, rate.name)
         if key != self._start_key:
             try:
@@ -634,6 +666,10 @@ class SyncEngine:
             self.settling = False
 
         if snap.playing and in_range:
+            if self.kick_until is not None:     # Play came during a kick
+                self.kick_until = None
+                self.shown = None
+            self._reset_watch()
             self._playing_step(now, target, vfd, st)
             st["state"] = "PLAY"
         else:
@@ -648,7 +684,9 @@ class SyncEngine:
             want = min(max(target, 0.0), last_frame)
             # align to the start of a video frame (players show first frame >= time)
             want = math.floor(want / vfd + 1e-6) * vfd
-            if self.shown is None or abs(want - self.shown) > 0.5 * vfd:
+            if self.kick_until is not None:
+                self._kicking(now, want, vfd)
+            elif self.shown is None or abs(want - self.shown) > 0.5 * vfd:
                 if now - self.last_seek >= self.SCRUB_SEEK_GAP:
                     # aim at the middle of the frame: a frame start like
                     # 47.041666 s must not round down into the previous frame
@@ -656,17 +694,26 @@ class SyncEngine:
                     self.shown = want
                     self.last_seek = now
                     self.nudges = [now + t for t in self.NUDGE_AFTER]
+                    self._watch_seek(now, want)
             elif self.nudges and now >= self.nudges[0]:
                 self.nudges.pop(0)
                 # alternate, so each seek asks for a time other than the one before
                 p.seek(want + 0.5 * vfd + (self.NUDGE if self.nudges else 0.0))
+                if not self.nudges:
+                    self.check_at = now + self.CHECK_AFTER
+            elif self.check_at is not None and now >= self.check_at:
+                self.check_at = None
+                if not self._drawn():
+                    self._stuck(now, want)
             if target < 0:
                 st["state"] = "BEFORE START"
             elif target > last_frame:
                 st["state"] = "PAST END"
             else:
                 st["state"] = "PLAY" if snap.playing else "STOP"
-            st["lock"] = "LOCKED" if self.shown is not None and abs(want - self.shown) <= 0.5 * vfd else "SYNCING"
+            st["lock"] = "LOCKED" if self.shown is not None and abs(want - self.shown) <= 0.5 * vfd \
+                and self.kick_until is None and self._drawn() else "SYNCING"
+            st["stuck"] = self.stuck_stage >= 3
             st["err_frames"] = 0.0 if st["lock"] == "LOCKED" else None
         st["speed"] = self.v_rate
         st["seek_lead_ms"] = self.seek_lead * 1000
@@ -674,6 +721,76 @@ class SyncEngine:
         self._idle = (not snap.playing and not self.v_playing and st.get("lock") == "LOCKED"
                       and not self.nudges)
         self.status = st
+
+    # ---- a player that stopped drawing ------------------------------------
+    def _reset_watch(self):
+        self.seek_base = None       # pictures drawn before the last seek
+        self.burst_base = None
+        self.burst_seeks = 0
+        self.burst_t = 0.0
+        self.check_at = None
+        self.kick_until = None
+        self.kick_base = None
+        self.stuck_stage = 0        # 0 fine, 1 kicked, 2 restarted, 3 gave up
+
+    def _drawn(self):
+        """Has a picture been drawn since the last seek? True if unknown."""
+        count = self.player.pictures()
+        if count is None or self.seek_base is None:
+            return True
+        if count > self.seek_base:
+            self.stuck_stage = 0
+            return True
+        return False
+
+    def _watch_seek(self, now, want):
+        count = self.player.pictures()
+        self.seek_base = count
+        self.check_at = None
+        if count is None:
+            return
+        if self.burst_base is None or count > self.burst_base:
+            if self.burst_base is not None:
+                self.stuck_stage = 0
+            self.burst_base, self.burst_seeks, self.burst_t = count, 0, now
+            return
+        self.burst_seeks += 1
+        if self.burst_seeks >= self.BURST_SEEKS and now - self.burst_t >= self.BURST_TIME:
+            self._stuck(now, want)
+
+    def _stuck(self, now, want):
+        p = self.player
+        self.burst_base = None
+        self.check_at = None
+        self.nudges = []
+        if self.stuck_stage >= 3:
+            return
+        self.stuck_stage += 1
+        step = ("unpausing", "restarting the player", "giving up: press Play in Pro Tools")[self.stuck_stage - 1]
+        self.log("picture stuck at video %.3f s (player at %s, %s, %s pictures before, %s now): %s"
+                 % (want, p.get_time(), p.state(), self.seek_base, p.pictures(), step))
+        if self.stuck_stage == 1:
+            self.kick_base = p.pictures()
+            self.kick_until = now + self.KICK_MAX
+            p.play()
+        elif self.stuck_stage == 2:
+            self._recovering = threading.Thread(target=p.recover, name="recover", daemon=True)
+            self._recovering.start()
+
+    def _kicking(self, now, want, vfd):
+        p = self.player
+        count = p.pictures()
+        rose = count is not None and count > self.kick_base
+        if not rose and now < self.kick_until:
+            return
+        self.log("unpaused: %s" % ("picture is back" if rose else "still no picture"))
+        self.kick_until = None
+        p.pause()
+        self.seek_base = count
+        p.seek(want + 0.5 * vfd)
+        self.shown = want
+        self.last_seek = now
+        self.nudges = [now + t for t in self.NUDGE_AFTER]
 
     def _estimate(self, now):
         v = self.player.get_time()

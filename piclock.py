@@ -208,7 +208,7 @@ class VLCPlayer(PlayerBase):
         args = ["--no-audio", "--no-video-title-show", "--no-osd", "--quiet",
                 "--no-snapshot-preview", "--no-mouse-events", "--no-keyboard-events",
                 "--no-sub-autodetect-file", "--no-spu", "--file-caching=150",
-                "--no-stats", "--no-media-library", "--no-interact"]
+                "--no-media-library", "--no-interact"]
         args.append("--avcodec-hw=any" if gpu_decoding else "--avcodec-hw=none")
         self.inst = vlc.Instance(args)
         if self.inst is None:
@@ -265,6 +265,7 @@ class VLCPlayer(PlayerBase):
             length = max(0, self.mp.get_length()) / 1000.0
         self._fps, self._len = fps, length
         self.mp.set_time(0)
+        self._media = media
         self.path = path
         self._loaded = True
 
@@ -280,6 +281,17 @@ class VLCPlayer(PlayerBase):
     def get_time(self):
         t = self.mp.get_time()
         return None if t < 0 else t / 1000.0
+
+    def pictures(self):
+        try:
+            stats = self.vlc.MediaStats()
+            if self._loaded and self._media.get_stats(stats):
+                return stats.displayed_pictures
+        except Exception:
+            pass
+        return None
+
+    def state(self): return str(self.mp.get_state())
 
     def play(self): self.mp.set_pause(0)
     def pause(self): self.mp.set_pause(1)
@@ -609,6 +621,7 @@ class App:
             self.player = PlayerBase()
 
         self.engine = SyncEngine(self.mtc, self.player)
+        self.engine.log = log
         self.engine.rate_setting = self.cfg["rate"]
         self.engine.offset_ms = float(self.cfg["offset_ms"])
         self.engine.start_tc_text = self.cfg.get("start_tc_default", "00:00:00:00")
@@ -2193,6 +2206,7 @@ class App:
                     start = tc or self._embedded_tc
                     if start:       # the new video never runs on the old one's start
                         self.engine.start_tc_text = start
+                    self.engine.wait_recover()
                     self.player.load(path)
                     self.engine.reset()
                 self.engine.wake()
@@ -2396,6 +2410,8 @@ class App:
         self._show(self.sb_info, text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
                                  (name, st.get("rate", "-"), off, err_txt))
         loops = self._loop_text()
+        if st.get("stuck"):
+            loops = "Picture stuck: press Play in Pro Tools"
         self._wrap_footer()     # the link's own text changes its width
         self._show(self.detail, text=self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
                    "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
@@ -2408,6 +2424,7 @@ class App:
             self._remember_video_geom()
             save_settings(self.cfg)
             self.engine.stop()
+            self.engine.wait_recover()
             # MIDI inputs are not closed: closing one while a message arrives can
             # freeze PicLock. main() ends the process, and Windows closes them.
             # The "PicLock MTC" port is left in place on purpose: Pro Tools only looks
