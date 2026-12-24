@@ -9,6 +9,7 @@ The player is anything with the interface of `PlayerBase`, so the engine can
 be tested with a simulated player.
 """
 
+import collections
 import math
 import statistics
 import threading
@@ -155,7 +156,7 @@ def resolve_rate(setting, mtc_type, video_fps):
 
 class MTCSnapshot:
     __slots__ = ("playing", "tc", "frac", "extra", "mtc_type", "version",
-                 "receiving", "loop")
+                 "receiving", "loop", "speed")
 
     def position(self, rate):
         """Session position in seconds, or None if no timecode seen yet."""
@@ -171,6 +172,9 @@ class MTCReceiver:
     MAX_EXTRAPOLATE = 0.25
     TRAILING_MAX = 0.5    # longest burst of quarter frames ignored after MMC STOP
     BREAK_MAX = 0.5       # s: a shorter silence without STOP/LOCATE is the same run
+    # Half speed (Shift+Play): quarter frames come half as often
+    SPEED_GAPS = 8        # gaps between quarter frames looked at
+    SPEED_MIN = 5         # gaps needed before the speed may change
     # Following Pro Tools' loops (see on_counter)
     COUNTER_SILENT = 0.5  # s without a counter message while playing = silent
     COUNTER_DELAY = 0.05  # s the counter trails MTC, until measured
@@ -205,6 +209,9 @@ class MTCReceiver:
         self._counter_t = -1.0
         self._counter_ok = True             # the last counter message was readable
         self._resume = None                 # (s, time) before a short break
+        self.speed = 1.0                    # timecode seconds per second: 1.0 or 0.5
+        self._gaps = collections.deque(maxlen=self.SPEED_GAPS)
+        self._since = 0                     # quarter frames since the anchor
         self._new_run()
         # set on every MIDI message: wakes the sync loop at once when it rests
         self.activity = threading.Event()
@@ -284,11 +291,18 @@ class MTCReceiver:
                         and self._anchor_time <= self._last_qf):
                     # carry the position over the break, so it doesn't lag
                     # until the next full timecode
-                    self._frac += (t - self._anchor_time) * self.tc_rate.fps
+                    self._frac += (t - self._anchor_time) * self.speed * self.tc_rate.fps
                     self._resume = (self.tc_rate.tc_to_seconds(*self._tc, frac=self._frac), t)
                 else:
                     self._new_run()
+                    self.speed = 1.0
                 self._anchor_time = t
+                self._gaps.clear()
+                self._since = 0
+            else:
+                self._since += 1
+                self._gaps.append(t - self._last_qf)
+                self._measure_speed(t)
             self._run_qf += 1
             self._last_qf = t
             self._last_msg = t
@@ -314,16 +328,35 @@ class MTCReceiver:
                 self._tc = (h, m & 0x3F, s & 0x3F, f & 0x1F)
                 self._frac = 1.75
                 self._anchor_time = t
+                self._since = 0
                 self._version += 1
                 self._have = 0
                 if self._resume is not None:
                     before, when = self._resume
                     self._resume = None
                     now_s = self.tc_rate.tc_to_seconds(*self._tc, frac=self._frac)
-                    if abs(now_s - before - (t - when)) > self.BREAK_MAX:
+                    if abs(now_s - before - (t - when) * self.speed) > self.BREAK_MAX:
                         self._new_run()     # it went somewhere else after all
                 if self._run_tc is None:
                     self._run_tc = self._tc
+
+    def _measure_speed(self, t):
+        """1.0 or 0.5, from the gaps between quarter frames. The median ignores
+        one long gap, the mean ignores bunched messages: both must agree."""
+        if len(self._gaps) < self.SPEED_MIN:
+            return
+        limit = 1.5 * 0.25 / self.tc_rate.fps
+        half = statistics.median(self._gaps) > limit
+        if half != (sum(self._gaps) / len(self._gaps) > limit):
+            return
+        speed = 0.5 if half else 1.0
+        if speed == self.speed:
+            return
+        # count the position up to here, not by a clock at the old speed
+        self._frac += 0.25 * self._since
+        self._anchor_time = t
+        self._since = 0
+        self.speed = speed
 
     def snapshot(self, now=None):
         if now is None:
@@ -337,11 +370,12 @@ class MTCReceiver:
             s.version = self._version
             s.receiving = self._last_msg > 0 and (now - self._last_msg) < 2.0
             s.loop = self._loop
+            s.speed = self.speed
             if s.playing:
-                s.extra = now - self._anchor_time
+                s.extra = (now - self._anchor_time) * self.speed
             elif self._last_qf > self._anchor_time:
                 # stopped after playing: we stopped just after the last quarter frame
-                s.extra = self._last_qf - self._anchor_time + 0.125 / 25.0
+                s.extra = (self._last_qf - self._anchor_time) * self.speed + 0.125 / 25.0
             else:
                 s.extra = 0.0
             s.extra = min(max(0.0, s.extra), self.MAX_EXTRAPOLATE)
@@ -416,10 +450,11 @@ class MTCReceiver:
             missed = self._missed or (silent and prev is not None)
             self._missed = False
             mtc = rate.tc_to_seconds(*self._tc, frac=self._frac) \
-                + min(max(0.0, t - self._anchor_time), self.MAX_EXTRAPOLATE)
+                + min(max(0.0, t - self._anchor_time) * self.speed, self.MAX_EXTRAPOLATE)
             diff = mtc - value
-            delay = statistics.median(self._delays) if len(self._delays) >= 5 \
-                else self._counter_delay
+            # the counter's delay is kept in real time, whatever the speed
+            delay = (statistics.median(self._delays) if len(self._delays) >= 5
+                     else self._counter_delay) * self.speed
             frame = 1.0 / rate.fps
             back = prev is not None and prev - value > 2.01 * frame
             seen = self._wrapped or bool(self._delays)     # a normal reading came first
@@ -429,8 +464,8 @@ class MTCReceiver:
                 self._refine = [diff - delay]
                 self._odd = []
             elif not self._wrapped:
-                if low <= diff <= high:
-                    self._delays.append(diff)
+                if low <= diff / self.speed <= high:
+                    self._delays.append(diff / self.speed)
                     del self._delays[:-50]
                 elif not seen:
                     self._late = True       # the first reading is already looped
@@ -570,6 +605,7 @@ class SyncEngine:
                 self.still.hide()
             self.v_playing = False
             self.v_rate = 1.0
+            self.speed = 1.0            # Pro Tools' speed as last followed
             self.shown = None           # video time shown while paused
             self.last_seek = -1.0
             self.nudges = []             # when to repeat the last stopped seek
@@ -718,7 +754,7 @@ class SyncEngine:
                     self._handover = (now + self.HANDOVER_MAX, p.pictures(), p.get_time())
             self._reset_watch()
             self._still_seen = (-1, 0.0)    # the wait for it starts again at the stop
-            self._playing_step(now, target, vfd, st)
+            self._playing_step(now, target, vfd, st, snap.speed)
             if self._handover:
                 end, count, t = self._handover
                 drawn = p.pictures()
@@ -945,13 +981,21 @@ class SyncEngine:
         self.settle_learn = learn
         self.err_f = 0.0
 
-    def _playing_step(self, now, target, vfd, st):
+    def _playing_step(self, now, target, vfd, st, speed):
         p = self.player
         self.nudges = []
+        changed = speed != self.speed
+        if changed:
+            self.speed = speed
+            self.log("Pro Tools plays at %s speed" % ("half" if speed < 1.0 else "normal"))
+        if (changed or not self.v_playing) and self.v_rate != speed:
+            p.set_rate(speed)
+            self.v_rate = speed
+            self.last_rate_change = now
         if not self.v_playing:
             # transport started: we are normally already parked on the right frame
             if self.shown is None or abs(self.shown - target) > 2 * vfd:
-                p.seek(target + self.seek_lead)
+                p.seek(target + self.seek_lead * speed)
             p.play()
             self.v_playing = True
             self.shown = None
@@ -976,7 +1020,7 @@ class SyncEngine:
             self.settling = False
             err0 = est - target
             if self.settle_learn and abs(err0) < self.HARD_SEEK:
-                self.seek_lead = min(0.5, max(0.0, self.seek_lead - 0.7 * err0))
+                self.seek_lead = min(0.5, max(0.0, self.seek_lead - 0.7 * err0 / speed))
             self.err_f = err0
 
         err = est - target
@@ -984,10 +1028,10 @@ class SyncEngine:
         st["err_frames"] = self.err_f / vfd
 
         if abs(err) > self.HARD_SEEK and abs(self.err_f) > self.HARD_SEEK * 0.5:
-            if self.v_rate != 1.0:
-                p.set_rate(1.0)
-                self.v_rate = 1.0
-            p.seek(target + self.seek_lead)
+            if self.v_rate != speed:
+                p.set_rate(speed)
+                self.v_rate = speed
+            p.seek(target + self.seek_lead * speed)
             self.last_seek = now
             self._begin_settle(now, learn=True)
             st["lock"] = "SYNCING"
@@ -997,10 +1041,10 @@ class SyncEngine:
         if abs(self.err_f) > 0.35 * vfd:
             lim = self.MAX_RATE_DEV_BIG if abs(self.err_f) > 2 * vfd else self.MAX_RATE_DEV
             dev = max(-lim, min(lim, self.err_f / self.CORRECT_TIME))
-            want_rate = 1.0 - dev
+            want_rate = speed * (1.0 - dev)
         elif abs(self.err_f) < 0.1 * vfd:
-            want_rate = 1.0
-        if want_rate != self.v_rate and (abs(want_rate - self.v_rate) > 0.01 or want_rate == 1.0):
+            want_rate = speed
+        if want_rate != self.v_rate and (abs(want_rate - self.v_rate) > 0.01 or want_rate == speed):
             if now - self.last_rate_change > 0.1:
                 p.set_rate(want_rate)
                 self.v_rate = want_rate
