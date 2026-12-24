@@ -1,5 +1,6 @@
 """
-PicLock's own MIDI port ("PicLock MTC"), so loopMIDI isn't needed.
+PicLock's own MIDI ports ("PicLock MTC", and two for "Follow loops", see
+piclock_hui), so loopMIDI isn't needed.
 
 Uses Windows MIDI Services (Windows 11 25H2+ with the Microsoft "Windows MIDI
 Services Transports" package): a *basic MIDI 1.0 loopback* is created at run
@@ -274,16 +275,18 @@ def _winmm_has_port(name):
 
 
 class VirtualPort:
-    """Creates PicLock's MIDI port in the background.
+    """Creates one of PicLock's MIDI ports ("PicLock MTC" unless named).
 
     start(on_done) calls on_done(status, message) from a worker thread, with
     status "created", "existing" (left from an earlier run; reused) or
     "unavailable" (no Windows MIDI Services loopback on this PC: use loopMIDI).
     """
 
-    def __init__(self, dll_path, log=print):
+    def __init__(self, dll_path, log=print, name=PORT_NAME, unique_id=UNIQUE_ID,
+                 description="Pro Tools sends MTC here; PicLock reads it"):
         self.dll_path = dll_path
         self.log = log
+        self.name, self.unique_id, self.description = name, unique_id, description
         self.status = None
         self._api = None
         self._assoc = None
@@ -294,13 +297,18 @@ class VirtualPort:
                                         name="piclock-vport")
         self._thread.start()
 
-    def _run(self, on_done):
+    def create(self):
+        """(status, message), in the calling thread (never the window's)."""
         status, msg = "unavailable", ""
         try:
             status, msg = self._create()
         except Exception as e:
             msg = "Windows MIDI Services: %r" % e
         self.status = status
+        return status, msg
+
+    def _run(self, on_done):
+        status, msg = self.create()
         try:
             on_done(status, msg)
         except Exception:
@@ -309,31 +317,31 @@ class VirtualPort:
     def _create(self):
         _ro_init()
         api = _Midi2(self.dll_path)
-        if _winmm_has_port(PORT_NAME):
+        if _winmm_has_port(self.name):
             # left from a run that was killed: take it over, so it's removed on quit
             try:
-                self._assoc = api.find(PORT_NAME)
+                self._assoc = api.find(self.name)
                 self._api = api if self._assoc else None
             except Exception as e:
-                self.log("%s find: %r" % (PORT_NAME, e))
+                self.log("%s find: %r" % (self.name, e))
             return "existing", "%s already there (left from an earlier run)%s" % (
-                PORT_NAME, ", taken over" if self._assoc else "")
+                self.name, ", taken over" if self._assoc else "")
         if not api.ensure_service():
             return "unavailable", "Windows MIDI Services isn't running"
         if not api.transport_available():
             return "unavailable", ("the Windows MIDI Services basic loopback isn't installed "
                                    "(Windows MIDI Services Transports package)")
-        r = api.create(PORT_NAME, UNIQUE_ID, "Pro Tools sends MTC here; PicLock reads it")
+        r = api.create(self.name, self.unique_id, self.description)
         if not r["success"]:
-            if _winmm_has_port(PORT_NAME):
-                return "existing", "%s already there" % PORT_NAME
-            return "unavailable", "could not create %s: %s (%s)" % (PORT_NAME, r["error"], r["error_code"])
+            if _winmm_has_port(self.name):
+                return "existing", "%s already there" % self.name
+            return "unavailable", "could not create %s: %s (%s)" % (self.name, r["error"], r["error_code"])
         self._api, self._assoc = api, r["association_id"]
         # the service publishes it to WinMM apps shortly after
         t0 = time.time()
-        while time.time() - t0 < 4 and not _winmm_has_port(PORT_NAME):
+        while time.time() - t0 < 4 and not _winmm_has_port(self.name):
             time.sleep(0.1)
-        return "created", "%s created (%.1f s)" % (PORT_NAME, time.time() - t0)
+        return "created", "%s created (%.1f s)" % (self.name, time.time() - t0)
 
     def stop(self, timeout=2.0):
         """Remove the port if this run created it. Close PicLock's own MIDI
@@ -345,9 +353,9 @@ class VirtualPort:
             try:
                 _ro_init()
                 ok, err = self._api.remove(self._assoc)
-                self.log("%s removed" % PORT_NAME if ok else "%s not removed: %s" % (PORT_NAME, err))
+                self.log("%s removed" % self.name if ok else "%s not removed: %s" % (self.name, err))
             except Exception as e:
-                self.log("%s remove: %r" % (PORT_NAME, e))
+                self.log("%s remove: %r" % (self.name, e))
 
         t = threading.Thread(target=rm, daemon=True)
         t.start()

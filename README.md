@@ -10,6 +10,7 @@ audio; PicLock keeps the picture locked to it in VLC.
 - Clicking or scrubbing in the timeline moves the picture to the exact frame (via MMC).
 - Small drift during playback is corrected by tiny speed changes; big jumps re-seek.
 - 23.976 / 24 / 25 / 29.97 NDF / 29.97 DF / 30 fps.
+- **Follow loops** (off until you tick it): the picture loops when Pro Tools loop playback does.
 - Finds the session open in Pro Tools and loads its video from the session's `Video Files` folder.
 - Makes its own MIDI port, **PicLock MTC**, on Windows 11 with Windows MIDI Services, so no loopMIDI is needed.
 - **Convert video…** turns any video into a Pro Tools-ready file: 1920×1080 DNxHD (36 at 23.976/24/25 fps,
@@ -61,6 +62,24 @@ a new unsigned app: choose **More info > Run anyway**.
    *Machine Follows Edit Insertion/Scrub*.
 6. Keep Pro Tools **offline** (the clock button must not be blue; Ctrl+J), or play flashes and never starts.
 
+## Follow loops (optional, once)
+
+In loop playback Pro Tools jumps back, but the timecode it sends keeps counting, so the picture runs on. With
+**Follow loops** ticked, PicLock also reads Pro Tools' main counter, by posing as a HUI mixing controller.
+It only answers Pro Tools' "are you there?"; it never presses a button or moves a fader. It needs PicLock's own
+MIDI ports (Windows MIDI Services), or two loopMIDI ports named **PicLock HUI Out** and **PicLock HUI In**.
+
+1. Tick **Follow loops** in PicLock, then restart Pro Tools.
+2. **Setup > Peripherals > MIDI Controllers:** Type **HUI**, Receive From **PicLock HUI In**,
+   Send To **PicLock HUI Out**.
+3. Keep Pro Tools' main counter on **Timecode**.
+
+The bottom line says why when loops aren't being followed. The first jump back shows a moment late, and loops
+shorter than about 0.3 s aren't followed.
+
+**Remove it:** untick **Follow loops** and set that row in MIDI Controllers back to none. While PicLock is closed,
+Pro Tools may say it can't communicate with the HUI; that is harmless.
+
 ## Using it
 
 1. Start PicLock, then Pro Tools.
@@ -99,7 +118,8 @@ Double-click `build_exe.bat`. It downloads [uv](https://docs.astral.sh/uv/) if n
 | `piclock_glass.py` | the liquid-glass look (drawn with Pillow) |
 | `piclock_splash.py` | the splash window; artwork in `splash_*.bin` (`make_splash.py` redraws it) |
 | `piclock_pt.py` | finds the video of the open Pro Tools session |
-| `piclock_vport.py` | creates the "PicLock MTC" port (Windows MIDI Services) |
+| `piclock_vport.py` | creates PicLock's MIDI ports (Windows MIDI Services) |
+| `piclock_hui.py` | Follow loops: reads Pro Tools' counter as a HUI controller |
 | `piclock_convert.py` | Convert video (ffmpeg) and reading a .mov's start timecode |
 | `piclock_update.py` | update check and install from this repository's releases |
 | `Windows.Devices.Midi2.dll` | Microsoft's Windows MIDI Services API (MIT) - see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |

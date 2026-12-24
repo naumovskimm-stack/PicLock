@@ -10,6 +10,7 @@ be tested with a simulated player.
 """
 
 import math
+import statistics
 import threading
 import time
 
@@ -154,13 +155,13 @@ def resolve_rate(setting, mtc_type, video_fps):
 
 class MTCSnapshot:
     __slots__ = ("playing", "tc", "frac", "extra", "mtc_type", "version",
-                 "receiving")
+                 "receiving", "loop")
 
     def position(self, rate):
         """Session position in seconds, or None if no timecode seen yet."""
         if self.tc is None:
             return None
-        return rate.tc_to_seconds(*self.tc, frac=self.frac) + self.extra
+        return rate.tc_to_seconds(*self.tc, frac=self.frac) + self.extra - self.loop
 
 
 class MTCReceiver:
@@ -169,6 +170,10 @@ class MTCReceiver:
     STOP_TIMEOUT = 0.09   # no quarter frames for this long = transport stopped
     MAX_EXTRAPOLATE = 0.25
     TRAILING_MAX = 0.5    # longest burst of quarter frames ignored after MMC STOP
+    # Following Pro Tools' loops (see on_counter)
+    COUNTER_SILENT = 0.5  # s without a counter message while playing = silent
+    COUNTER_DELAY = 0.05  # s the counter trails MTC, until measured
+    COUNTER_REFINE = 11   # measurements after a wrap (the first and 10 more)
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -190,6 +195,13 @@ class MTCReceiver:
         self._mmc_stopped = False
         self._last_ignored = -1.0
         self._stop_time = -1.0
+        # loop following: Pro Tools loops its counter, but the MTC counts on
+        self.tc_rate = TCRate("25")         # set by the sync engine
+        self._counter_delay = self.COUNTER_DELAY    # learned in an earlier run
+        self._delays = []
+        self._counter_t = -1.0
+        self._counter_ok = True             # the last counter message was readable
+        self._new_run()
         # set on every MIDI message: wakes the sync loop at once when it rests
         self.activity = threading.Event()
 
@@ -241,6 +253,7 @@ class MTCReceiver:
             self._last_piece = -1
             self._version += 1
             self._last_msg = t
+            self._new_run()
 
     def _quarter_frame(self, b, t):
         piece = (b >> 4) & 7
@@ -258,6 +271,7 @@ class MTCReceiver:
                 # transport just started: run on from the last located position
                 self._run_qf = 0
                 self._anchor_time = t
+                self._new_run()
             self._run_qf += 1
             self._last_qf = t
             self._last_msg = t
@@ -285,6 +299,8 @@ class MTCReceiver:
                 self._anchor_time = t
                 self._version += 1
                 self._have = 0
+                if self._run_tc is None:
+                    self._run_tc = self._tc
 
     def snapshot(self, now=None):
         if now is None:
@@ -297,6 +313,7 @@ class MTCReceiver:
             s.mtc_type = self._type
             s.version = self._version
             s.receiving = self._last_msg > 0 and (now - self._last_msg) < 2.0
+            s.loop = self._loop
             if s.playing:
                 s.extra = now - self._anchor_time
             elif self._last_qf > self._anchor_time:
@@ -306,6 +323,105 @@ class MTCReceiver:
                 s.extra = 0.0
             s.extra = min(max(0.0, s.extra), self.MAX_EXTRAPOLATE)
         return s
+
+    # ---- Pro Tools' loop playback ------------------------------------------
+    # In loop playback Pro Tools' counter goes back at every wrap while the MTC
+    # it sends counts straight on. The MTC stays the clock; the counter (read
+    # over HUI, piclock_hui) only says how far back to take it:
+    # loop = MTC - counter - the counter's normal delay, measured afresh at
+    # every wrap, so nothing adds up.
+
+    def _new_run(self):
+        """A new transport run or a located position: nothing is looped."""
+        delays = self._delays
+        if len(delays) >= 5:
+            self._counter_delay = statistics.median(delays)
+        self._loop = 0.0            # s taken off the MTC position
+        self._delays = []           # MTC - counter before the first wrap
+        self._wrapped = False
+        self._refine = None         # measurements since the last wrap
+        self._prev_counter = None   # s, last readable counter of this run
+        self._missed = False        # the counter was silent or unreadable
+        self._run_tc = None         # first timecode of this run
+
+    def clear_loop(self):
+        with self._lock:
+            self._delays = []
+            self._new_run()
+
+    def _counter_seconds(self, digits, rate):
+        """digits: the counter, rightmost first (FF SS MM HH), None = not sent.
+        Pro Tools only sends digits that change, so leading ones it never sent
+        are still the ones the run started with."""
+        d = list(digits)
+        if None in d:
+            k = d.index(None)
+            if k < 2 or any(x is not None for x in d[k:]):
+                return None
+            h, m, s, f = self._run_tc
+            d[k:] = [f % 10, f // 10, s % 10, s // 10, m % 10, m // 10, h % 10, h // 10][k:]
+        f, s, m, h = (d[i + 1] * 10 + d[i] for i in (0, 2, 4, 6))
+        if h >= 24 or m >= 60 or s >= 60 or f >= rate.nominal:
+            return None
+        return rate.tc_to_seconds(h, m, s, f)
+
+    def on_counter(self, digits, t=None):
+        """A new reading of Pro Tools' main counter: 8 digits, rightmost first,
+        or None when it isn't showing timecode."""
+        if t is None:
+            t = time.perf_counter()
+        self.activity.set()
+        with self._lock:
+            silent = self._counter_t >= 0 and t - self._counter_t > self.COUNTER_SILENT
+            self._counter_t = t
+            self._counter_ok = digits is not None
+            # stopped: the counter's return to the selection start isn't a wrap
+            if self._mmc_stopped or (t - self._last_qf) >= self.STOP_TIMEOUT \
+                    or self._run_tc is None:
+                return
+            rate = self.tc_rate
+            value = None if digits is None else self._counter_seconds(digits, rate)
+            if value is None:
+                self._counter_ok = False
+                self._missed = True
+                return
+            prev, self._prev_counter = self._prev_counter, value
+            missed = self._missed or (silent and prev is not None)
+            self._missed = False
+            mtc = rate.tc_to_seconds(*self._tc, frac=self._frac) \
+                + min(max(0.0, t - self._anchor_time), self.MAX_EXTRAPOLATE)
+            diff = mtc - value
+            delay = statistics.median(self._delays) if len(self._delays) >= 5 \
+                else self._counter_delay
+            frame = 1.0 / rate.fps
+            back = prev is not None and prev - value > 2.01 * frame
+            if back or (missed and diff - delay - self._loop > 2.01 * frame):
+                self._wrapped = True
+                self._refine = [diff - delay]
+            elif self._refine is not None and len(self._refine) < self.COUNTER_REFINE:
+                self._refine.append(diff - delay)
+            else:
+                if not self._wrapped:
+                    self._delays.append(diff)
+                    del self._delays[:-50]
+                return
+            loop = statistics.median(self._refine)
+            self._loop = loop if loop > 2 * frame else 0.0
+
+    def loop_status(self, now=None):
+        """(seconds taken off the MTC, counter problem or "")."""
+        if now is None:
+            now = time.perf_counter()
+        with self._lock:
+            playing = (now - self._last_qf) < self.STOP_TIMEOUT and not self._mmc_stopped
+            if not self._counter_ok:
+                problem = "unreadable"
+            elif playing and self._run_qf > 48 \
+                    and now - self._counter_t > self.COUNTER_SILENT:
+                problem = "silent"
+            else:
+                problem = ""
+            return self._loop, problem
 
 
 # --------------------------------------------------------------------------
@@ -423,6 +539,7 @@ class SyncEngine:
         loaded = p.is_loaded()
         vfps = normalize_fps(p.fps()) if loaded else 0.0
         self.rate = rate = resolve_rate(self.rate_setting, snap.mtc_type, vfps)
+        self.mtc.tc_rate = rate
         pos = snap.position(rate)
 
         st = {

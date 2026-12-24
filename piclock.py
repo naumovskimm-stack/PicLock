@@ -23,6 +23,7 @@ from tkinter import ttk, filedialog, messagebox
 
 import piclock_glass as glass
 import piclock_pt
+import piclock_hui
 import piclock_vport
 import piclock_update
 import piclock_convert
@@ -356,6 +357,7 @@ DEFAULTS = {
     "fullscreen": True,
     "status_bar": True,
     "gpu_decoding": False,
+    "follow_loops": False,
     "last_video": "",
     "video_folder": "",
     "start_tc_default": "01:00:00:00",
@@ -558,6 +560,9 @@ class App:
         self.mtc = MTCReceiver()
         self.player = None
         self.midi = None
+        self.hui = None               # "Follow loops": the HUI connection
+        self._loop_note = None        # its problem, last written to the log
+        self._loop_logged = 0.0       # loop offset last written to the log
         self.loading = False
         self._lock_shown = False
         self._update_status = ""      # shown in the footer while an update downloads
@@ -622,6 +627,8 @@ class App:
         self._vport_result = None
         self.vport.start(lambda st, msg: setattr(self, "_vport_result", (st, msg)))
         self.root.after(100, self._vport_poll)
+        if self.cfg.get("follow_loops"):
+            self._open_hui()
 
         # Video: taken once from the session open in Pro Tools; if there is none,
         # reopen the last video. Pro Tools is checked again every few seconds
@@ -980,6 +987,9 @@ class App:
         self.follow_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(b, text="Follow timecode", variable=self.follow_var,
                         style="Card.TCheckbutton").pack(side="left", padx=(14, 0))
+        self.loops_var = tk.BooleanVar(value=self.cfg.get("follow_loops", False))
+        ttk.Checkbutton(b, text="Follow loops", variable=self.loops_var, style="Card.TCheckbutton",
+                        command=self.toggle_follow_loops).pack(side="left", padx=(14, 0))
         ttk.Label(b, text="Drag videos here", style="Muted.Card.TLabel").pack(side="right")
 
         # ---- footer: text straight on the glass background ----
@@ -1115,6 +1125,8 @@ class App:
         except Exception as e:
             ports = []
             log("ports: %r" % e)
+        # the HUI ports carry no timecode: never offered, never picked
+        ports = [p for p in ports if not p.startswith(piclock_hui.PORT_PREFIX)]
         self.port_combo["values"] = ports
         want = self.cfg.get("midi_port", "")
         pick = None
@@ -1164,6 +1176,51 @@ class App:
             self.cfg["midi_port"] = piclock_vport.PORT_NAME
             save_settings(self.cfg)
         self.refresh_ports()
+
+    # ---------------- follow Pro Tools loops ----------------
+    def _open_hui(self):
+        self._loop_note = None
+        self.hui = piclock_hui.HuiLink(self.mtc, resource_path("Windows.Devices.Midi2.dll"), log=log)
+        self.hui.open()
+
+    def toggle_follow_loops(self):
+        on = self.loops_var.get()
+        self.cfg["follow_loops"] = on
+        save_settings(self.cfg)
+        log("Follow loops: %s" % ("on" if on else "off"))
+        if self.hui:
+            self.hui.close()
+            self.hui = None
+        self.mtc.clear_loop()
+        self.engine.wake()
+        if on:
+            self._open_hui()
+            self._pick(messagebox.showinfo, title="PicLock - Follow loops", message=(
+                "Set this up once, with PicLock left open:\n\n"
+                "1. Restart Pro Tools, so it sees PicLock's two new MIDI ports.\n"
+                "2. Setup > Peripherals > MIDI Controllers, first free row:\n"
+                "      Type: HUI\n"
+                "      Receive From: %s\n"
+                "      Send To: %s\n"
+                "3. Keep Pro Tools' main counter on Timecode.\n\n"
+                "While PicLock is closed, Pro Tools may say it can't talk to the HUI. "
+                "That is harmless; delete the HUI row if you stop using this."
+                % (piclock_hui.IN_PORT, piclock_hui.OUT_PORT)))
+
+    def _loop_text(self):
+        """What the bottom line says about loops; also keeps log.txt up to date."""
+        if not self.hui:
+            return ""
+        problem = self.hui.problem()
+        loop = self.mtc.loop_status()[0]
+        if problem != self._loop_note and not problem.endswith("…"):
+            log("Follow loops: %s" % (problem or "ready"))
+            self._loop_note = problem
+        if abs(loop - self._loop_logged) > 0.2:
+            if loop:
+                log("Follow loops: Pro Tools looped, MTC is %.2f s ahead" % loop)
+            self._loop_logged = loop
+        return "Follow loops: " + problem if problem else ""
 
     # ---------------- updates (GitHub Releases) ----------------
     def _upd_link_text(self, msg="Check for updates"):
@@ -2340,8 +2397,10 @@ class App:
         self._show_pill(self.sb_state, "● " + (sb_key or "—"), sb_key)
         self._show(self.sb_info, text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
                                  (name, st.get("rate", "-"), off, err_txt))
-        self._show(self.detail, text=self._update_status or self._auto_msg or
-                   "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
+        loops = self._loop_text()
+        self._show(self.detail, text=self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
+                   "Seek lead %.0f ms   %s%s" % (
+                       st.get("seek_lead_ms", 0), "Following loops   " if self.hui else "", st.get("detail", "")))
 
     def quit(self):
         if self._conv_cancel:
@@ -2353,6 +2412,8 @@ class App:
             self.engine.stop()
             if self.midi:
                 self.midi.close()
+            if self.hui:
+                self.hui.close()
             # The "PicLock MTC" port is left in place on purpose: Pro Tools only looks
             # for MIDI ports when it starts, so removing it would cut Pro Tools off
             # until it restarts. The next PicLock takes the same port over; Windows
