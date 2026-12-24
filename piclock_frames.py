@@ -111,8 +111,9 @@ class PictureWindow:
         self.u, self.g = _api()
         self.log = log
         self._register()
-        # WS_CHILD | WS_CLIPSIBLINGS, hidden until there is a picture
-        self.hwnd = self.u.CreateWindowExW(0, CLASS_NAME, "", 0x44000000, 0, 0, max(1, width), max(1, height),
+        # WS_CHILD | WS_CLIPSIBLINGS, hidden until there is a picture. WS_DISABLED:
+        # clicks on the picture go to the window under it (menu, double-click)
+        self.hwnd = self.u.CreateWindowExW(0, CLASS_NAME, "", 0x4C000000, 0, 0, max(1, width), max(1, height),
                                            parent, None, None, None)
         if not self.hwnd:
             raise OSError("could not create the picture window")

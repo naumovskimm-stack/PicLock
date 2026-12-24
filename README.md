@@ -118,7 +118,7 @@ the HUI; that is harmless.
 3. The video of the open session loads by itself; or click **Open video…**.
 4. **Video starts at TC:** the session timecode of the video's first frame (for example 01:00:00:00),
    or park Pro Tools on the first frame and click **Use current PT position**. Saved per video.
-5. **Video screen**, **Fullscreen** (F11) and the right-click menu on the picture choose where and how big
+5. **Video screen**, **Fullscreen** (F11), a double-click on the picture and the right-click menu on the picture choose where and how big
    the picture is. The video window remembers its position and size.
 6. **Picture offset:** calibrate lip-sync once with a 2-pop or clap; + means the picture shows earlier.
 

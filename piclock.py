@@ -696,6 +696,26 @@ class App:
         self.vlc_frame.place(x=0, y=0, relwidth=1, relheight=1)
         for wid in (w, self.video_frame, self.vlc_frame, bar, self.sb_state, self.sb_tc, self.sb_info):
             wid.bind("<Button-3>", self._video_menu)
+        w.bind("<Double-Button-1>", self._video_double_click)    # its children's clicks arrive here too
+
+    def _video_double_click(self, event):
+        """Double-click on the picture: fullscreen and half size, back and forth."""
+        if self._pickers or event.widget not in (self.video_win, self.video_frame, self.vlc_frame):
+            return
+        self.set_video_size("half" if self._video_fs else "full")
+
+    def _refresh_monitors(self):
+        """Screens can be added, removed or resized while PicLock runs: read them
+        again, keeping the selected one (found by its position)."""
+        mons = list_monitors(self.root)
+        if mons == self.monitors:
+            return
+        i = self.mon_combo.current()
+        at = self.monitors[i][1:3] if 0 <= i < len(self.monitors) else None
+        self.monitors = mons
+        self.mon_combo.config(values=[m[0] for m in mons])
+        self.mon_combo.current(next((n for n, m in enumerate(mons) if m[1:3] == at), 0))
+        log("screens changed: %s" % ", ".join("%s at %d,%d" % m[:3] for m in mons))
 
     def _build_own_player(self):
         """The player that does without VLC. Its window is made here, on Tk's thread."""
@@ -732,6 +752,7 @@ class App:
     def _video_menu(self, event):
         if self._pickers:     # a size change now would cover the open picker
             return
+        self._refresh_monitors()
         m = tk.Menu(self.root, tearoff=0, bg=C["card"], fg=C["text"], activebackground=C["accent"],
                     activeforeground="white", selectcolor=C["green"], bd=0, relief="flat",
                     font=(UI, 10))
@@ -807,6 +828,7 @@ class App:
         return None
 
     def apply_video_placement(self, restore=False):
+        self._refresh_monitors()
         mons = self.monitors
         w = self.video_win
         fs = self.fullscreen_var.get()
@@ -1011,6 +1033,7 @@ class App:
         if not (0 <= mi < len(self.monitors)):
             mi = next((i for i, m in enumerate(self.monitors) if not m[5]), 0)
         self.mon_combo.current(mi)
+        self.mon_combo.config(postcommand=self._refresh_monitors)
         self.mon_combo.pack(side="left", fill="x", expand=True)
         self.mon_combo.bind("<<ComboboxSelected>>", lambda e: self.apply_video_placement())
         ttk.Button(f, text="Show / hide video", command=self.toggle_video_window).pack(side="left", padx=(8, 0))
