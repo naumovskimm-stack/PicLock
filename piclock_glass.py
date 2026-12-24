@@ -221,6 +221,16 @@ class CanvasLabel:
     def place_at(self, x, y):
         self.cv.coords(self.item, x, y)
 
+    def width(self):
+        box = self.cv.bbox(self.item)
+        return box[2] - box[0] if box else 0
+
+    def wrap(self, width):
+        """Break the text into lines no wider than width pixels."""
+        if width != getattr(self, "_width", None):
+            self._width = width
+            self.cv.itemconfigure(self.item, width=max(1, width))
+
     def on_click(self, command, hover_fill):
         """Make the label a link: hand cursor and brighter text on hover."""
         normal = self.cv.itemcget(self.item, "fill")

@@ -1010,6 +1010,12 @@ class App:
         self.detail.place_at(edge, y)
         if hasattr(self, "upd_link"):
             self.upd_link.place_at(W - edge, y)
+            self._wrap_footer()
+
+    def _wrap_footer(self):
+        """The bottom line wraps before it reaches "Check for updates"."""
+        edge = self._mx - self.glass.pad + glass.px(6)
+        self.detail.wrap(self.glass.cv.winfo_width() - 2 * edge - self.upd_link.width() - glass.px(16))
 
     # ---------------- dark dialog ----------------
     def _pick(self, picker, **options):
@@ -2390,6 +2396,7 @@ class App:
         self._show(self.sb_info, text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
                                  (name, st.get("rate", "-"), off, err_txt))
         loops = self._loop_text()
+        self._wrap_footer()     # the link's own text changes its width
         self._show(self.detail, text=self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
                    "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
 
