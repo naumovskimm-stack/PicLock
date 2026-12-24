@@ -593,6 +593,9 @@ class App:
         self._add_waiting = False
         self._add_total = 0           # videos in the batch being added, 0 = none
         self._add_failed = []         # "name (why)" of those in it that didn't make it
+        self._add_now = None          # the added video being converted or read
+        self._conv_now = None         # the video ffmpeg is converting by itself
+        self._pending = []            # (file or None, text) rows above the list
         self._picking = False         # the Convert video window is open
         self._want = None             # (video, since) the timecode asks for
         self._held = None             # (timecode's video,) when one was opened by hand
@@ -1076,6 +1079,7 @@ class App:
         b.pack(fill="x", pady=(6, 0))
         ttk.Button(b, text="Add video…", command=self.add_videos_dialog).pack(side="left")
         ttk.Button(b, text="Remove", command=self.remove_video).pack(side="left", padx=(6, 0))
+        self.cancel_all_btn = ttk.Button(b, text="Cancel all", command=self.cancel_all)   # shown while adding
         ttk.Label(b, text="Drag videos here", style="Muted.Card.TLabel").pack(side="right")
 
         # ---- footer: text straight on the glass background ----
@@ -1573,6 +1577,9 @@ class App:
     def _auto_start(self, folder, src, add_to=None):
         """Start the queued MP4 as soon as nothing else is going on.
         add_to: the file to make for a video dropped or added to the list."""
+        if add_to and self._add_now != src:         # Cancel all
+            self._auto_busy = False
+            return
         if self._conv_cancel or self._offering or self._picking or self.loading or self.mtc.snapshot().playing:
             self._update_status = "Waiting to convert %s" % os.path.basename(src)
             self.root.after(1000, self._auto_start, folder, src, add_to)
@@ -1588,7 +1595,8 @@ class App:
         def give_up(why, short):
             done()
             if add_to:
-                self._add_fail(src, short)
+                if self._add_now == src:            # else: Cancel all
+                    self._add_fail(src, short)
             else:
                 self._auto_say(why)
         ff = piclock_convert.find_ffmpeg()
@@ -1617,6 +1625,9 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _auto_convert(self, ffmpeg, src, dst, info, session, added, done):
+        if added and self._add_now != src:          # Cancel all
+            done()
+            return
         if self._conv_cancel or self._picking:
             self.root.after(1000, self._auto_convert, ffmpeg, src, dst, info, session, added, done)
             return
@@ -1675,13 +1686,79 @@ class App:
         entries = self._entries()
         starts = [self.cfg["start_tc_by_file"].get(p) for p in entries]
         self.video_list.delete(0, "end")
+        self._pending = self._pending_rows()
+        for i, (_, text) in enumerate(self._pending):
+            self.video_list.insert("end", text)
+            if text.startswith("▶"):
+                self.video_list.itemconfig(i, bg=C["accent"], fg="white")
+            else:
+                self.video_list.itemconfig(i, fg=C["muted"])
         for i, path in enumerate(entries):
             tc = self.cfg["start_tc_by_file"].get(path) or "no timecode"
             mark = "   (file is missing)" if not os.path.isfile(path) else \
                    "   (same start: click to choose)" if starts[i] and starts.count(starts[i]) > 1 else ""
             self.video_list.insert("end", "%-13s %s%s" % (tc, os.path.basename(path), mark))
             if path == self._current_video:
-                self.video_list.selection_set(i)
+                self.video_list.selection_set(len(self._pending) + i)
+
+    def _pending_rows(self):
+        now = self._conv_now or self._add_now
+        rows = []
+        if now:
+            if self._conv_now:
+                text = "▶ converting %3d %%  %s" % (self._conv_prog * 100, os.path.basename(now))
+            elif self.mtc.snapshot().playing and not now.lower().endswith(".mov"):
+                text = "▶ on hold while Pro Tools plays  %s" % os.path.basename(now)
+            else:
+                text = "▶ starting…        %s" % os.path.basename(now)
+            rows.append((now, text))
+        rows += [(p, "  waiting          %s" % os.path.basename(p)) for _, p in self._add_queue]
+        return rows
+
+    def _show_pending(self):
+        """Keep the rows and the Cancel all button in step with the conversions."""
+        rows = self._pending_rows()
+        if rows != self._pending:
+            look_of = lambda r: [(p, t.startswith("▶")) for p, t in r]
+            if look_of(rows) == look_of(self._pending):     # only the current one's text moved
+                for i, (old, new) in enumerate(zip(self._pending, rows)):
+                    if old != new:
+                        selected = self.video_list.selection_includes(i)
+                        look = {k: self.video_list.itemcget(i, k) for k in ("bg", "fg")}
+                        self.video_list.delete(i)
+                        self.video_list.insert(i, new[1])
+                        self.video_list.itemconfig(i, **look)
+                        if selected:
+                            self.video_list.selection_set(i)
+                self._pending = rows
+            else:
+                self._refresh_list()
+                self.video_list.yview_moveto(0)
+        show = bool(self._add_total)
+        if show != bool(self.cancel_all_btn.winfo_manager()):
+            if show:
+                self.cancel_all_btn.pack(side="left", padx=(6, 0))
+            else:
+                self.cancel_all_btn.pack_forget()
+
+    def cancel_all(self):
+        """Stop the conversion that runs and drop every video still waiting."""
+        dropped = [p for _, p in self._add_queue]
+        self._add_queue = []
+        now = self._conv_now or self._add_now
+        if now and not now.lower().endswith(".mov"):
+            dropped.append(now)
+        self._add_now = None          # a conversion about to start sees this and gives up
+        for path in dropped:
+            if not path.lower().endswith(".mov"):
+                self._auto_decline(path)        # nor at the next start, like a single Cancel
+        if self._conv_cancel and now:
+            self._conv_cancel.set()
+        for path in dropped:
+            log("not added: %s (cancel all)" % path)
+        self._add_failed, self._add_total = [], 0
+        self._update_status = ""
+        self._auto_say("Cancelled: %d video%s not added" % (len(dropped), "" if len(dropped) == 1 else "s"))
 
     def add_video(self, path, file_tc=None):
         """Put a video in this session's list (the loaded one stays in it too).
@@ -1774,6 +1851,7 @@ class App:
             if self._auto_busy or self._conv_cancel or self._offering or self._picking:
                 self._add_later()
                 return
+            self._add_now = None
             if not self._add_queue:
                 self._add_report()
                 return
@@ -1786,6 +1864,7 @@ class App:
             if self._auto_msg.startswith("Waiting:"):
                 self._auto_say("")
             session, src = self._add_queue.pop(ready)
+            self._add_now = src
             if session != self._session:
                 self._add_fail(src, "another session was opened")
                 continue
@@ -1830,9 +1909,22 @@ class App:
 
     def remove_video(self):
         sel = self.video_list.curselection()
-        if sel:
+        if sel and sel[0] < len(self._pending):     # not in the list yet: stop it from waiting
+            path = self._pending[sel[0]][0]
+            waiting = [q for q in self._add_queue if q[1] != path]
+            if len(waiting) < len(self._add_queue):
+                self._add_total -= len(self._add_queue) - len(waiting)
+                self._add_queue = waiting
+                log("not added: %s (removed while waiting)" % path)
+            elif path == self._conv_now:            # the one being converted: same as Cancel
+                self._conv_cancel.set()
+            elif path == self._add_now:             # not started yet
+                self._add_now = None
+                self._add_total -= 1
+                log("not added: %s (removed before it started)" % path)
+        elif sel:
             entries = list(self._entries())
-            path = entries.pop(sel[0])
+            path = entries.pop(sel[0] - len(self._pending))
             self._removed.add(path)          # the file itself is not touched
             if path == self._current_video:
                 self._held = None
@@ -1841,9 +1933,9 @@ class App:
     def _pick_entry(self, event=None):
         """Show the clicked video until the timecode moves to another one."""
         sel = self.video_list.curselection()
-        if not sel or self.loading:
+        if not sel or self.loading or sel[0] < len(self._pending):
             return
-        path = self._entries()[sel[0]]
+        path = self._entries()[sel[0] - len(self._pending)]
         if not os.path.isfile(path):
             self._auto_say("%s is missing" % os.path.basename(path), 30)
             return
@@ -2150,6 +2242,7 @@ class App:
         self._conv_result = None
         self._conv_t0 = time.time()
         self.conv_btn.config(text="Cancel  0 %")
+        self._conv_now = o.get("auto")
         log("convert %s -> %s (%s fps, tc %s, burn %s)" % (src, o["dst"], o["rate"], o["tc"], o["burn"]))
 
         def work():
@@ -2168,18 +2261,24 @@ class App:
         if self._conv_result is None:
             self.conv_btn.config(text="Cancel  %d %%" % (self._conv_prog * 100))
             if o.get("auto"):
-                self._update_status = "Converting %s to DNxHD %d, %s fps…  %d %%" % (
+                n = self._add_total - len(self._add_queue)
+                self._update_status = "Converting %s%s to DNxHD %d, %s fps…  %d %%" % (
+                    "%d of %d: " % (n, self._add_total) if o["added"] and self._add_total > 1 else "",
                     os.path.basename(o["auto"]), piclock_convert.RATE[o["rate"]][4], o["rate"],
                     self._conv_prog * 100)
             self.root.after(250, lambda: self._convert_poll(o))
             return
         err = self._conv_result[1]
         self._conv_cancel = None
+        self._conv_now = None
+        stopped_all = bool(o.get("added")) and self._add_now != o["auto"]
         if o.get("auto"):
             self._update_status = ""
             if err:
                 self._auto_decline(o["auto"])
-                if o["added"]:
+                if stopped_all:
+                    pass                    # cancel_all already said so
+                elif o["added"]:
                     self._add_fail(o["auto"], "cancelled" if err == "cancelled" else "conversion failed: %s" % err)
                 else:
                     self._auto_say("%s wasn't converted: %s" % (os.path.basename(o["auto"]), err))
@@ -2549,6 +2648,7 @@ class App:
         self.root.after(50, self._tick)
         self._follow()
         self._load_postponed()
+        self._show_pending()
         st = self.engine.status
         receiving = st.get("receiving")
         self._mtc_seen = self._mtc_seen or bool(receiving)
