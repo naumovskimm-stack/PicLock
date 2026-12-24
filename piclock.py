@@ -263,6 +263,9 @@ class VLCPlayer(PlayerBase):
             fps = self.mp.get_fps() or 0.0
         if not length:
             length = max(0, self.mp.get_length()) / 1000.0
+        if not fps and not length:      # VLC "plays" a damaged file: no picture, no error
+            self.mp.stop()
+            raise RuntimeError("Can't read this video: it's damaged or not finished.\n%s" % path)
         self._fps, self._len = fps, length
         self.mp.set_time(0)
         self._media = media
@@ -2308,7 +2311,7 @@ class App:
                 player = self.own
             except Exception as e:
                 log("own player cannot open it:\n" + traceback.format_exc())
-                why = "not DNxHD" if "not DNxHD" in str(e) else str(e)
+                why = "not DNxHD" if "not DNxHD" in str(e) else "own player can't read it"
         if player is None:
             sys.setswitchinterval(0.005)
             if self.own:
@@ -2341,6 +2344,7 @@ class App:
         self.own_box.state(["!disabled"])
         if err:
             self.file_label.config(text="(none)")
+            self.vinfo.config(text=err.split("\n")[0].rstrip(":"))    # stays after the box is closed
             self._bad.add(path)
             self._current_video = None
             self._error(err)
