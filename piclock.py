@@ -46,7 +46,7 @@ def error_box(title, msg, parent=None):
 
 
 APP = "PicLock"
-VERSION = "1.6"
+VERSION = "1.7"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
