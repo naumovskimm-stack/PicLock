@@ -585,6 +585,7 @@ class App:
         self._restart_path = None     # set when an update is installed
         self._pt_last = None          # last Pro Tools session found (for "Save to")
         self._conv_cancel = None      # threading.Event while a conversion runs
+        self._dl_added = None         # the ffmpeg download started for an added video
         self._conv_state = {}         # remembered choices of the convert pop-up
         self._offering = False        # the "get ffmpeg" question is open
         self._session = None          # folder of the Pro Tools session last found
@@ -1610,6 +1611,7 @@ class App:
                                                         "ffmpeg is missing"))
             finally:
                 self._offering = False
+            self._dl_added = self._conv_cancel if add_to else None
             return
         dst = add_to or os.path.join(os.path.dirname(src), piclock_convert.output_name(src))
         session = self._session
@@ -1685,12 +1687,14 @@ class App:
     def _refresh_list(self):
         entries = self._entries()
         starts = [self.cfg["start_tc_by_file"].get(p) for p in entries]
+        sel = self.video_list.curselection()
+        chosen = self._pending[sel[0]][0] if sel and sel[0] < len(self._pending) else None
         self.video_list.delete(0, "end")
         self._pending = self._pending_rows()
         for i, (_, text) in enumerate(self._pending):
             self.video_list.insert("end", text)
             if text.startswith("▶"):
-                self.video_list.itemconfig(i, bg=C["accent"], fg="white")
+                self.video_list.itemconfig(i, bg=C["greenbg"], fg=C["green"])
             else:
                 self.video_list.itemconfig(i, fg=C["muted"])
         for i, path in enumerate(entries):
@@ -1698,8 +1702,12 @@ class App:
             mark = "   (file is missing)" if not os.path.isfile(path) else \
                    "   (same start: click to choose)" if starts[i] and starts.count(starts[i]) > 1 else ""
             self.video_list.insert("end", "%-13s %s%s" % (tc, os.path.basename(path), mark))
-            if path == self._current_video:
+            if path == self._current_video and not chosen:
                 self.video_list.selection_set(len(self._pending) + i)
+        for i, (path, _) in enumerate(self._pending):
+            if path == chosen:
+                self.video_list.selection_set(i)
+                break
 
     def _pending_rows(self):
         now = self._conv_now or self._add_now
@@ -1709,6 +1717,8 @@ class App:
                 text = "▶ converting %3d %%  %s" % (self._conv_prog * 100, os.path.basename(now))
             elif self.mtc.snapshot().playing and not now.lower().endswith(".mov"):
                 text = "▶ on hold while Pro Tools plays  %s" % os.path.basename(now)
+            elif self._conv_cancel and self._conv_cancel is not self._dl_added:
+                text = "▶ after the other conversion  %s" % os.path.basename(now)
             else:
                 text = "▶ starting…        %s" % os.path.basename(now)
             rows.append((now, text))
@@ -1752,7 +1762,8 @@ class App:
         for path in dropped:
             if not path.lower().endswith(".mov"):
                 self._auto_decline(path)        # nor at the next start, like a single Cancel
-        if self._conv_cancel and now:
+        # never a conversion the user started by hand with Convert video…
+        if self._conv_cancel and (self._conv_now or self._conv_cancel is self._dl_added):
             self._conv_cancel.set()
         for path in dropped:
             log("not added: %s (cancel all)" % path)
@@ -1910,17 +1921,22 @@ class App:
     def remove_video(self):
         sel = self.video_list.curselection()
         if sel and sel[0] < len(self._pending):     # not in the list yet: stop it from waiting
-            path = self._pending[sel[0]][0]
-            waiting = [q for q in self._add_queue if q[1] != path]
+            path, text = self._pending[sel[0]]
+            # by row: the same file dropped twice has a waiting twin of the current one
+            waiting = self._add_queue if text.startswith("▶") else [q for q in self._add_queue if q[1] != path]
             if len(waiting) < len(self._add_queue):
                 self._add_total -= len(self._add_queue) - len(waiting)
                 self._add_queue = waiting
+                if self._auto_msg.startswith("Waiting:"):   # _add_next says it again if still true
+                    self._auto_say("")
                 log("not added: %s (removed while waiting)" % path)
             elif path == self._conv_now:            # the one being converted: same as Cancel
                 self._conv_cancel.set()
             elif path == self._add_now:             # not started yet
                 self._add_now = None
                 self._add_total -= 1
+                if self._update_status.startswith("Waiting to convert"):
+                    self._update_status = ""
                 log("not added: %s (removed before it started)" % path)
         elif sel:
             entries = list(self._entries())
@@ -2068,8 +2084,9 @@ class App:
 
     def _convert_video(self):
         if self._conv_cancel:                      # button reads "Cancel" while converting
+            running = self._conv_cancel      # it may finish while the question is open
             if self._dialog("Stop converting?", buttons=(("Keep going", False, True), ("Stop", True, False))):
-                self._conv_cancel.set()
+                running.set()
             return
         ff = piclock_convert.find_ffmpeg()
         if not ff:
