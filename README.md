@@ -93,7 +93,7 @@ Both need **VLC 3.x, 64-bit** from [videolan.org](https://www.videolan.org) (the
    (leave MMC Remote off).
 4. **Preferences > Synchronization:** turn on *Machine Follows Edit Insertion/Scrub*.
 5. **Setup > Peripherals > MIDI Controllers** (for loop playback): Type **HUI**,
-   Receive From **PicLock HUI In**, Send To **PicLock HUI Out** (both under **Predefined**).
+   Receive From **PicLock HUI In**, Send To **PicLock HUI Out**.
 6. **Window > Transport:** show the Synchronization buttons and turn on **GEN MTC**.
 7. **Setup > Session:** check the timecode rate and session start.
 8. Keep the main counter on **Timecode**, and Pro Tools **offline** (the clock button must not be blue; Ctrl+J).
