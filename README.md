@@ -4,7 +4,7 @@
 
 **Video sync for Pro Tools.** PicLock is an external video player for Windows
 that follows Pro Tools (12.5 and newer) over MIDI Time Code. Pro Tools plays the
-audio; PicLock keeps the picture locked to it in VLC.
+audio; PicLock keeps the picture locked to it.
 
 - Play / stop follow the Pro Tools transport.
 - Clicking or scrubbing in the timeline moves the picture to the exact frame (via MMC).
@@ -13,7 +13,7 @@ audio; PicLock keeps the picture locked to it in VLC.
 - The picture loops when Pro Tools loop playback does.
 - Finds the session open in Pro Tools and loads its video from the session's `Video Files` folder.
 - Makes its own MIDI port, **PicLock MTC**, on Windows 11 with Windows MIDI Services, so no loopMIDI is needed.
-- **PicLock's own player**: DNxHD videos play without VLC; other files still play in VLC, and the window
+- **PicLock's own player**: DNxHD .mov videos play without VLC; other files still play in VLC, and the window
   says why.
 - **Convert video…** turns any video into a Pro Tools-ready file: 1920×1080 DNxHD (36 at 23.976/24/25 fps,
   45/75/90 at higher rates), 16-bit 48 kHz PCM, .mov. A pop-up lets you keep the frame rate or change it, and
@@ -158,7 +158,10 @@ Double-click `build_exe.bat`. It downloads [uv](https://docs.astral.sh/uv/) if n
 
 ## Releasing an update
 
-1. Raise `VERSION` in `piclock.py` (for example `1.2`) and build.
+1. Raise `VERSION` in `piclock.py` (for example `1.2`), run `make_splash.py` and build.
+   While PicLock contains FFmpeg (`vendor/`), every release also needs `ffmpeg-9.1.tar.xz`, `av-19.1.0.tar.gz` and
+   `build_av.sh` attached, `PicLock.exe.sha256`, and notes that say it uses FFmpeg under LGPL 2.1 and link to
+   `THIRD_PARTY_NOTICES.md`.
 2. Publish a GitHub release tagged `v1.2` with `PicLock.exe` attached; the release notes are what users see.
 3. Installed copies check the latest release when they start (or on **Check for updates**) and offer **Update**: it downloads the exe,
    verifies its SHA-256 against the release, swaps it in and restarts PicLock.
