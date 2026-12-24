@@ -282,8 +282,10 @@ class MTCReceiver:
                 if (not stopped and self._run_tc is not None
                         and t - self._last_qf < self.BREAK_MAX
                         and self._anchor_time <= self._last_qf):
-                    self._resume = (self.tc_rate.tc_to_seconds(*self._tc, frac=self._frac),
-                                    self._anchor_time)
+                    # carry the position over the break, so it doesn't lag
+                    # until the next full timecode
+                    self._frac += (t - self._anchor_time) * self.tc_rate.fps
+                    self._resume = (self.tc_rate.tc_to_seconds(*self._tc, frac=self._frac), t)
                 else:
                     self._new_run()
                 self._anchor_time = t
