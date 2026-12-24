@@ -22,7 +22,7 @@ echo Building... a temporary Python is downloaded into uv's cache.
 :: the splash picture has the version number drawn into it, so redraw it every time
 uv run --no-project --python 3.12 --with pillow --with numpy python make_splash.py
 if errorlevel 1 goto failed
-uv run --no-project --python 3.12 --with pyinstaller --with pillow --with python-vlc --with python-rtmidi --with tkinterdnd2 ^
+uv run --no-project --python 3.12 --with pyinstaller --with pillow --with python-vlc --with python-rtmidi --with tkinterdnd2 --with av ^
   pyinstaller --noconfirm --clean PicLock.spec
 if errorlevel 1 goto failed
 

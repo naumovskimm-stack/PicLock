@@ -614,7 +614,7 @@ class App:
         try:
             self.player = VLCPlayer(gpu_decoding=self.cfg.get("gpu_decoding", False))
             self.video_win.update_idletasks()
-            self.player.set_window(self.video_frame.winfo_id())
+            self.player.set_window(self.vlc_frame.winfo_id())
         except Exception as e:
             log(traceback.format_exc())
             self._error(str(e))
@@ -622,6 +622,7 @@ class App:
 
         self.engine = SyncEngine(self.mtc, self.player)
         self.engine.log = log
+        self._build_still()
         self.engine.rate_setting = self.cfg["rate"]
         self.engine.offset_ms = float(self.cfg["offset_ms"])
         self.engine.start_tc_text = self.cfg.get("start_tc_default", "00:00:00:00")
@@ -681,8 +682,26 @@ class App:
         w.geometry("960x580")
         # right-click menu on the picture (VLC ignores the mouse, so the
         # click reaches these Tk widgets)
-        for wid in (w, self.video_frame, bar, self.sb_state, self.sb_tc, self.sb_info):
+        # VLC gets a window of its own, so the own stopped picture can lie over it
+        self.vlc_frame = tk.Frame(self.video_frame, bg="black")
+        self.vlc_frame.place(x=0, y=0, relwidth=1, relheight=1)
+        for wid in (w, self.video_frame, self.vlc_frame, bar, self.sb_state, self.sb_tc, self.sb_info):
             wid.bind("<Button-3>", self._video_menu)
+
+    def _build_still(self):
+        """PicLock's own picture while stopped. Without it VLC shows it, as before."""
+        if not (IS_WIN and isinstance(self.player, VLCPlayer)):
+            return
+        try:
+            import piclock_frames
+            f = self.video_frame
+            f.update_idletasks()
+            still = piclock_frames.StillPicture(f.winfo_id(), f.winfo_width(), f.winfo_height(), log)
+        except Exception:
+            log("own stopped picture not available:\n" + traceback.format_exc())
+            return
+        f.bind("<Configure>", lambda e: still.resize(e.width, e.height), add="+")
+        self.engine.still = still
 
     def _video_menu(self, event):
         if self._pickers:     # a size change now would cover the open picker
@@ -2208,8 +2227,12 @@ class App:
                         self.engine.start_tc_text = start
                     if not self.engine.wait_recover():
                         raise RuntimeError("Video player hangs: restart PicLock")
+                    if self.engine.still:
+                        self.engine.still.open(None)
                     self.player.load(path)
                     self.engine.reset()
+                    if self.engine.still:       # it says in the log why, if it can't
+                        self.engine.still.open(path)
                 self.engine.wake()
             except Exception as e:
                 log(traceback.format_exc())
@@ -2430,6 +2453,8 @@ class App:
                 w.withdraw()
             self.engine.stop()
             idle = self.engine.wait_recover(1.0)
+            if self.engine.still:
+                self.engine.still.close()
             # MIDI inputs are not closed: closing one while a message arrives can
             # freeze PicLock. main() ends the process, and Windows closes them.
             # The "PicLock MTC" port is left in place on purpose: Pro Tools only looks

@@ -44,3 +44,8 @@ FFmpeg is licensed under the LGPL v2.1 or later: https://ffmpeg.org/legal.html
   (BSD-style) - drag and drop.
 - [Pillow](https://pypi.org/project/pillow/) (MIT-CMU) - draws the glass look.
 - Python and Tcl/Tk (PSF / BSD-style licences), packed with [PyInstaller](https://pyinstaller.org).
+
+## PyAV (test builds only, licence not settled)
+
+`av` draws the stopped picture. PyAV is BSD-3-Clause, but its Windows files hold FFmpeg libraries that include
+x264 and x265, normally GPL. Settle this before a release.

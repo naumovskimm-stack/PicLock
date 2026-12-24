@@ -512,6 +512,10 @@ class SyncEngine:
     BURST_SEEKS = 8         # while scrubbing: this many seeks ...
     BURST_TIME = 0.5        # ... over at least this long without a picture
     KICK_MAX = 0.5          # s to wait for a picture while unpaused
+    # With PicLock's own picture, the player is only sent to a stopped position
+    # once it rests, and stays covered at play until it shows pictures again.
+    STILL_REST = 0.15       # s
+    HANDOVER_MAX = 0.5      # s
 
     def __init__(self, mtc, player):
         self.mtc = mtc
@@ -529,6 +533,7 @@ class SyncEngine:
         self._recover_t = 0.0
         self._hang_logged = False
         self.log = lambda msg: None
+        self.still = None           # PicLock's own stopped picture (piclock_frames)
         self._start_key = None      # (start TC text, rate) -> parsed seconds, parsed once
         self._start_val = None
         self.reset()
@@ -555,6 +560,11 @@ class SyncEngine:
         with self.lock:
             self.wait_recover()
             self._reset_watch()
+            self._still_n = None        # frame asked of the own picture, and since when
+            self._still_t = 0.0
+            self._handover = None       # (give up at, pictures, player time) at play
+            if self.still:
+                self.still.hide()
             self.v_playing = False
             self.v_rate = 1.0
             self.shown = None           # video time shown while paused
@@ -690,7 +700,15 @@ class SyncEngine:
                 self.kick_until = None
                 self.shown = None
             self._reset_watch()
+            if self.still and self.still.visible() and self._handover is None:
+                self._handover = (now + self.HANDOVER_MAX, p.pictures(), p.get_time())
             self._playing_step(now, target, vfd, st)
+            if self._handover:
+                end, count, t = self._handover
+                drawn = p.pictures()
+                if now >= end or ((count is None or drawn is None or drawn > count) and p.get_time() != t):
+                    self.still.hide()
+                    self._handover = None
             st["state"] = "PLAY"
         else:
             if self.v_playing:
@@ -704,10 +722,24 @@ class SyncEngine:
             want = min(max(target, 0.0), last_frame)
             # align to the start of a video frame (players show first frame >= time)
             want = math.floor(want / vfd + 1e-6) * vfd
+            self._handover = None
+            own = self.still is not None and self.still.ready()
+            resting = True
+            if own:
+                n = int(want / vfd + 0.5)
+                if n != self._still_n:
+                    self._still_n, self._still_t = n, now
+                self.still.want(n)
+                if self.still.drawn == n:       # never uncover an old picture
+                    self.still.show()
+                resting = now - self._still_t >= self.STILL_REST
+                if not resting and self.shown is not None and abs(want - self.shown) > 0.5 * vfd:
+                    self.nudges = []            # they were for the position left behind
+                    self.check_at = None
             if self.kick_until is not None:
                 self._kicking(now, want, vfd)
             elif self.shown is None or abs(want - self.shown) > 0.5 * vfd:
-                if now - self.last_seek >= self.SCRUB_SEEK_GAP:
+                if resting and now - self.last_seek >= self.SCRUB_SEEK_GAP:
                     # aim at the middle of the frame: a frame start like
                     # 47.041666 s must not round down into the previous frame
                     p.seek(want + 0.5 * vfd)
@@ -734,6 +766,10 @@ class SyncEngine:
             st["lock"] = "LOCKED" if self.shown is not None and abs(want - self.shown) <= 0.5 * vfd \
                 and self.kick_until is None and self._drawn() else "SYNCING"
             st["stuck"] = self.stuck_stage >= 3
+            if own:     # what is on screen is the own picture, whatever VLC does
+                right = self.still.visible() and self.still.drawn == self._still_n
+                st["lock"] = "LOCKED" if right else "SYNCING"
+                st["stuck"] = st["stuck"] and not right
             st["err_frames"] = 0.0 if st["lock"] == "LOCKED" else None
         st["speed"] = self.v_rate
         st["seek_lead_ms"] = self.seek_lead * 1000
