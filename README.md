@@ -23,8 +23,8 @@ audio; PicLock keeps the picture locked to it in VLC.
   later are not loaded or converted. The bottom line says what it did or why it didn't; if no folder was found,
   click that line to choose one. Details are in `%APPDATA%\PicLock\log.txt`.
 - **Several videos in one session:** drag them onto PicLock (or use **Add video…**). MP4s are converted first.
-  With **Follow timecode** ticked, PicLock shows the video with the latest start at or before Pro Tools' position,
-  so give each video its own start timecode. Click a video to stay on it. The list is remembered per session, and
+  PicLock always shows the video with the latest start at or before Pro Tools' position, so give each video its
+  own start timecode. Click a video to look at it; it stays until the timecode moves to another video. The list is remembered per session, and
   such a session opens from its list instead of the newest file. **Remove** takes a video off the list only.
 - Reads the start timecode stored in a .mov and sets *Video starts at TC* by itself.
 - Updates itself: when a new release is published here, PicLock offers it on its next start;

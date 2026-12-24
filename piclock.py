@@ -577,6 +577,7 @@ class App:
         self._add_waiting = False
         self._picking = False         # the Convert video window is open
         self._want = None             # (video, since) the timecode asks for
+        self._held = None             # (timecode's video,) when one was opened by hand
         self._bad = set()             # videos that didn't load
         self._gone = set()            # listed videos whose file is missing just now
         self._chose = False           # a video was chosen by hand: nothing replaces it
@@ -985,9 +986,6 @@ class App:
         b.pack(fill="x", pady=(6, 0))
         ttk.Button(b, text="Add video…", command=self.add_videos_dialog).pack(side="left")
         ttk.Button(b, text="Remove", command=self.remove_video).pack(side="left", padx=(6, 0))
-        self.follow_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(b, text="Follow timecode", variable=self.follow_var,
-                        style="Card.TCheckbutton").pack(side="left", padx=(14, 0))
         ttk.Label(b, text="Drag videos here", style="Muted.Card.TLabel").pack(side="right")
 
         # ---- footer: text straight on the glass background ----
@@ -1587,7 +1585,7 @@ class App:
         file_tc: the start timecode stored in the file, if it has one."""
         entries = list(self._entries())
         if not entries:
-            self.follow_var.set(True)         # a new list follows Pro Tools
+            self._held = None                 # a new list follows Pro Tools
         cur = self._current_video
         # the video loaded for this session belongs to the list, wherever it is stored
         if not entries and cur and cur not in self._removed and (
@@ -1693,11 +1691,14 @@ class App:
         sel = self.video_list.curselection()
         if sel:
             entries = list(self._entries())
-            self._removed.add(entries.pop(sel[0]))   # the file itself is not touched
+            path = entries.pop(sel[0])
+            self._removed.add(path)          # the file itself is not touched
+            if path == self._current_video:
+                self._held = None
             self._set_entries(entries)
 
     def _pick_entry(self, event=None):
-        """A click on a video holds it until Follow timecode is ticked again."""
+        """Show the clicked video until the timecode moves to another one."""
         sel = self.video_list.curselection()
         if not sel or self.loading:
             return
@@ -1705,18 +1706,23 @@ class App:
         if not os.path.isfile(path):
             self._auto_say("%s is missing" % os.path.basename(path), 30)
             return
-        self.follow_var.set(False)
-        self._chose = True
+        self._hold()
+        if self._held[0] not in (None, path):
+            self._auto_say("Showing %s until the timecode moves to another video" % os.path.basename(path), 8)
         if self.video_win.state() == "withdrawn":
             self.apply_video_placement(restore=True)
         if path != self._current_video:
             self.load_video(path)
 
-    def _follow(self):
-        """Load the video that covers Pro Tools' position."""
+    def _hold(self):
+        """A video was opened by hand: it stays while the timecode stays where it is."""
         entries = self._entries()
-        if not entries or not self.follow_var.get() or self.loading or self._offering:
-            return
+        self._held = (self._tc_video(entries, self._starts(entries)),)
+        self._want = None
+        self._chose = True
+
+    def _starts(self, entries):
+        """Start of each listed video in seconds, None = unknown or unusable."""
         starts = []
         for path in entries:
             try:
@@ -1725,12 +1731,29 @@ class App:
                 starts.append(parse_tc(tc, self.engine.rate) if tc and not skip else None)
             except ValueError:
                 starts.append(None)
+        return starts
+
+    def _tc_video(self, entries, starts, current=None):
+        """The listed video that covers Pro Tools' position, or None."""
+        i = pick_video(self.engine.session_position(), starts, current)
+        return entries[i] if i is not None else None
+
+    def _follow(self):
+        """Load the video that covers Pro Tools' position."""
+        entries = self._entries()
+        if not entries or self.loading or self._offering:
+            return
+        starts = self._starts(entries)
         current = entries.index(self._current_video) if self._current_video in entries else None
         if current is not None and not self.cfg["start_tc_by_file"].get(self._current_video):
             self._want = None       # where this one starts isn't known, so nothing can take its place yet
             return
-        i = pick_video(self.engine.session_position(), starts, current)
-        want = entries[i] if i is not None else None
+        if self._held:
+            if self._tc_video(entries, starts) == self._held[0]:
+                self._want = None
+                return
+            self._held = None
+        want = self._tc_video(entries, starts, current)
         if want is None or want == self._current_video:
             self._want = None
         elif not self._want or self._want[0] != want:
@@ -1750,7 +1773,7 @@ class App:
         """A Pro Tools session PicLock just found: open its video, this once."""
         self._session, self._want = session, None
         self._chose = False
-        self.follow_var.set(True)
+        self._held = None
         self._refresh_list()
         entries = [p for p in self._entries() if os.path.isfile(p)]
         key = os.path.normcase(session)
@@ -2046,8 +2069,7 @@ class App:
             self.start_var.set(o["tc"])
         if self.video_win.state() == "withdrawn":
             self.apply_video_placement(restore=True)
-        self.follow_var.set(False)
-        self._chose = True
+        self._hold()
         self.load_video(dst)
         self._update_status = "Converted in %d:%02d" % (took // 60, took % 60)
         self.root.after(8000, lambda: setattr(self, "_update_status", ""))
@@ -2139,8 +2161,7 @@ class App:
         if path:
             if self.video_win.state() == "withdrawn":
                 self.apply_video_placement(restore=True)
-            self.follow_var.set(False)
-            self._chose = True
+            self._hold()
             self.load_video(path)
 
     def load_video(self, path, from_pt=None):
