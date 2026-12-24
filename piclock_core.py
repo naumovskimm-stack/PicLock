@@ -170,6 +170,7 @@ class MTCReceiver:
     STOP_TIMEOUT = 0.09   # no quarter frames for this long = transport stopped
     MAX_EXTRAPOLATE = 0.25
     TRAILING_MAX = 0.5    # longest burst of quarter frames ignored after MMC STOP
+    BREAK_MAX = 0.5       # s: a shorter silence without STOP/LOCATE is the same run
     # Following Pro Tools' loops (see on_counter)
     COUNTER_SILENT = 0.5  # s without a counter message while playing = silent
     COUNTER_DELAY = 0.05  # s the counter trails MTC, until measured
@@ -203,6 +204,7 @@ class MTCReceiver:
         self._delays = []
         self._counter_t = -1.0
         self._counter_ok = True             # the last counter message was readable
+        self._resume = None                 # (s, time) before a short break
         self._new_run()
         # set on every MIDI message: wakes the sync loop at once when it rests
         self.activity = threading.Event()
@@ -261,6 +263,7 @@ class MTCReceiver:
         piece = (b >> 4) & 7
         val = b & 0x0F
         with self._lock:
+            stopped = self._mmc_stopped
             if self._mmc_stopped:
                 # ignore trailing quarter frames after STOP, but never for more
                 # than TRAILING_MAX: a continuous stream past that is a new run
@@ -272,8 +275,18 @@ class MTCReceiver:
             if (t - self._last_qf) >= self.STOP_TIMEOUT:
                 # transport just started: run on from the last located position
                 self._run_qf = 0
+                # Timecode can break off for a moment while Pro Tools plays on.
+                # That must not forget how far it has looped. A STOP or a
+                # LOCATE (it moves the anchor past the last quarter frame)
+                # means a real new run.
+                if (not stopped and self._run_tc is not None
+                        and t - self._last_qf < self.BREAK_MAX
+                        and self._anchor_time <= self._last_qf):
+                    self._resume = (self.tc_rate.tc_to_seconds(*self._tc, frac=self._frac),
+                                    self._anchor_time)
+                else:
+                    self._new_run()
                 self._anchor_time = t
-                self._new_run()
             self._run_qf += 1
             self._last_qf = t
             self._last_msg = t
@@ -301,6 +314,12 @@ class MTCReceiver:
                 self._anchor_time = t
                 self._version += 1
                 self._have = 0
+                if self._resume is not None:
+                    before, when = self._resume
+                    self._resume = None
+                    now_s = self.tc_rate.tc_to_seconds(*self._tc, frac=self._frac)
+                    if abs(now_s - before - (t - when)) > self.BREAK_MAX:
+                        self._new_run()     # it went somewhere else after all
                 if self._run_tc is None:
                     self._run_tc = self._tc
 
@@ -335,6 +354,7 @@ class MTCReceiver:
 
     def _new_run(self):
         """A new transport run or a located position: nothing is looped."""
+        self._resume = None
         delays = self._delays
         if len(delays) >= 5:
             self._counter_delay = statistics.median(delays)
