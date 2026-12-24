@@ -1,5 +1,5 @@
 """
-PicLock's own MIDI ports ("PicLock MTC", and two for "Follow loops", see
+PicLock's own MIDI ports ("PicLock MTC", and two to follow loop playback, see
 piclock_hui), so loopMIDI isn't needed.
 
 Uses Windows MIDI Services (Windows 11 25H2+ with the Microsoft "Windows MIDI

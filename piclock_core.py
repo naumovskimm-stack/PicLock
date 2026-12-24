@@ -349,18 +349,6 @@ class MTCReceiver:
         self._odd = []              # readings that disagree with the offset
         self._late = False          # joined mid-run: no offset until the next one
 
-    def clear_loop(self, now=None):
-        """"Follow loops" was switched: forget the offset. Switched on while
-        playing, loops may have gone by unseen, so wait for the next run."""
-        if now is None:
-            now = time.perf_counter()
-        with self._lock:
-            self._delays = []
-            self._new_run()
-            self._counter_t = -1.0
-            self._counter_ok = True
-            self._late = (now - self._last_qf) < self.STOP_TIMEOUT
-
     def _counter_seconds(self, digits, rate):
         """digits: the counter, rightmost first (FF SS MM HH), None = not sent.
         Pro Tools only sends digits that change, so leading ones it never sent

@@ -1,5 +1,5 @@
 """
-"Follow loops": PicLock poses as a HUI (a mixing controller Pro Tools supports)
+Following loops: PicLock poses as a HUI (a mixing controller Pro Tools supports)
 to read Pro Tools' main counter. In loop playback the counter goes back at every
 wrap while the MTC counts straight on; MTCReceiver takes the difference off.
 
@@ -73,9 +73,7 @@ class HuiLink:
     """The two ports and the decoder; open() works in the background.
 
     The ports are never closed while PicLock runs: closing a MIDI input while a
-    message is arriving can freeze the whole program (python-rtmidi). Switching
-    "Follow loops" off only sets `active`: pings are still answered, the counter
-    is ignored."""
+    message is arriving can freeze the whole program (python-rtmidi)."""
 
     PING_TIMEOUT = 3.0      # Pro Tools pings about every 0.8 s
 
@@ -84,7 +82,6 @@ class HuiLink:
         self.dll_path = dll_path
         self.log = log
         self.state = "starting"      # starting / open / failed
-        self.active = True           # "Follow loops" is ticked
         self.error = ""
         self.decoder = None
         self._midi = []
@@ -117,7 +114,7 @@ class HuiLink:
                 else:
                     time.sleep(0.2)
             writer.open_port(names[1])
-            self.decoder = HuiDecoder(writer.send_message, self._counter)
+            self.decoder = HuiDecoder(writer.send_message, self.receiver.on_counter)
             reader.ignore_types(sysex=False, timing=True, active_sense=True)
             reader.set_callback(self._cb)
             self._midi = [reader, writer]
@@ -127,11 +124,7 @@ class HuiLink:
         except Exception as e:
             self.error = str(e)
             self.state = "failed"
-            self.log("Follow loops: %s" % e)
-
-    def _counter(self, digits, t):
-        if self.active:
-            self.receiver.on_counter(digits, t)
+            self.log("Loops: %s" % e)
 
     @staticmethod
     def _index(ports, name):
@@ -155,7 +148,8 @@ class HuiLink:
         if ping is None or now - ping > self.PING_TIMEOUT:
             if ping is None and now - self._opened_at < self.PING_TIMEOUT:
                 return "waiting for Pro Tools…"
-            return "Pro Tools isn't connected (Setup > Peripherals > MIDI Controllers: HUI)"
+            return ("add a HUI in Pro Tools: Setup > Peripherals > MIDI Controllers, "
+                    "PicLock HUI In / Out")
         if not self.decoder.in_timecode():
             return "set Pro Tools' main counter to Timecode"
         problem = self.receiver.loop_status(now)[1]

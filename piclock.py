@@ -357,7 +357,6 @@ DEFAULTS = {
     "fullscreen": True,
     "status_bar": True,
     "gpu_decoding": False,
-    "follow_loops": False,
     "last_video": "",
     "video_folder": "",
     "start_tc_default": "01:00:00:00",
@@ -560,9 +559,10 @@ class App:
         self.mtc = MTCReceiver()
         self.player = None
         self.midi = None
-        self.hui = None               # "Follow loops": the HUI connection
+        self.hui = None               # HUI connection, to follow Pro Tools loops
         self._loop_note = None        # its problem, last written to the log
         self._loop_logged = 0.0       # loop offset last written to the log
+        self._mtc_seen = False        # Pro Tools has sent timecode this run
         self.loading = False
         self._lock_shown = False
         self._update_status = ""      # shown in the footer while an update downloads
@@ -627,8 +627,9 @@ class App:
         self._vport_result = None
         self.vport.start(lambda st, msg: setattr(self, "_vport_result", (st, msg)))
         self.root.after(100, self._vport_poll)
-        if self.cfg.get("follow_loops"):
-            self._open_hui()
+        # reads Pro Tools' counter, so the picture loops when its playback does
+        self.hui = piclock_hui.HuiLink(self.mtc, resource_path("Windows.Devices.Midi2.dll"), log=log)
+        self.hui.open()
 
         # Video: taken once from the session open in Pro Tools; if there is none,
         # reopen the last video. Pro Tools is checked again every few seconds
@@ -987,9 +988,6 @@ class App:
         self.follow_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(b, text="Follow timecode", variable=self.follow_var,
                         style="Card.TCheckbutton").pack(side="left", padx=(14, 0))
-        self.loops_var = tk.BooleanVar(value=self.cfg.get("follow_loops", False))
-        ttk.Checkbutton(b, text="Follow loops", variable=self.loops_var, style="Card.TCheckbutton",
-                        command=self.toggle_follow_loops).pack(side="left", padx=(14, 0))
         ttk.Label(b, text="Drag videos here", style="Muted.Card.TLabel").pack(side="right")
 
         # ---- footer: text straight on the glass background ----
@@ -1178,53 +1176,21 @@ class App:
         self.refresh_ports()
 
     # ---------------- follow Pro Tools loops ----------------
-    def _open_hui(self):
-        self._loop_note = None
-        self.hui = piclock_hui.HuiLink(self.mtc, resource_path("Windows.Devices.Midi2.dll"), log=log)
-        self.hui.open()
-
-    def toggle_follow_loops(self):
-        on = self.loops_var.get()
-        self.cfg["follow_loops"] = on
-        save_settings(self.cfg)
-        log("Follow loops: %s" % ("on" if on else "off"))
-        # the HUI link is never closed while PicLock runs (see piclock_hui)
-        if self.hui:
-            self.hui.active = False
-        self.mtc.clear_loop()
-        self.engine.wake()
-        if on:
-            if self.hui and self.hui.state != "failed":
-                self._loop_note = None
-                self.hui.active = True
-            else:
-                self._open_hui()
-            self._pick(messagebox.showinfo, title="PicLock - Follow loops", message=(
-                "Set this up once, with PicLock left open:\n\n"
-                "1. Restart Pro Tools, so it sees PicLock's two new MIDI ports.\n"
-                "2. Setup > Peripherals > MIDI Controllers, first free row:\n"
-                "      Type: HUI\n"
-                "      Receive From: %s\n"
-                "      Send To: %s\n"
-                "3. Keep Pro Tools' main counter on Timecode.\n\n"
-                "While PicLock is closed, Pro Tools may say it can't talk to the HUI. "
-                "That is harmless; delete the HUI row if you stop using this."
-                % (piclock_hui.IN_PORT, piclock_hui.OUT_PORT)))
-
     def _loop_text(self):
-        """What the bottom line says about loops; also keeps log.txt up to date."""
-        if not self.hui or not self.hui.active:
+        """What the bottom line says about loops; also keeps log.txt up to date.
+        The window only says it once Pro Tools is sending timecode."""
+        if not self.hui:
             return ""
         problem = self.hui.problem()
         loop = self.mtc.loop_status()[0]
         if problem != self._loop_note and not problem.endswith("…"):
-            log("Follow loops: %s" % (problem or "ready"))
+            log("Loops: %s" % (problem or "ready"))
             self._loop_note = problem
         if abs(loop - self._loop_logged) > 0.2:
             if loop:
-                log("Follow loops: Pro Tools looped, MTC is %.2f s ahead" % loop)
+                log("Loops: Pro Tools looped, MTC is %.2f s ahead" % loop)
             self._loop_logged = loop
-        return "Follow loops: " + problem if problem else ""
+        return "Loops: " + problem if problem and self._mtc_seen else ""
 
     # ---------------- updates (GitHub Releases) ----------------
     def _upd_link_text(self, msg="Check for updates"):
@@ -2369,6 +2335,7 @@ class App:
         self._load_postponed()
         st = self.engine.status
         receiving = st.get("receiving")
+        self._mtc_seen = self._mtc_seen or bool(receiving)
         led = "● MTC %s" % st.get("mtc_type", "") if receiving else "● no MTC"
         self._show(self.mtc_led, text=led, fg=C["green"] if receiving else C["muted"])
         tc = st.get("session_tc", "--:--:--:--")
@@ -2403,8 +2370,7 @@ class App:
                                  (name, st.get("rate", "-"), off, err_txt))
         loops = self._loop_text()
         self._show(self.detail, text=self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
-                   "Seek lead %.0f ms   %s%s" % (
-                       st.get("seek_lead_ms", 0), "Following loops   " if self.hui and self.hui.active else "", st.get("detail", "")))
+                   "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
 
     def quit(self):
         if self._conv_cancel:
