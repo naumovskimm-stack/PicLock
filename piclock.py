@@ -1589,7 +1589,7 @@ class App:
             self._auto_say("%s needs ffmpeg to convert" % name)
             self._offering = True
             try:
-                self._ffmpeg_offer(then=lambda: self._auto_start(folder, src, add_to), lead="%s is an MP4. " % name,
+                self._ffmpeg_offer(then=lambda: self._auto_start(folder, src, add_to), lead="%s needs converting. " % name,
                                    fail=lambda: give_up("%s wasn't converted: ffmpeg is missing" % name))
             finally:
                 self._offering = False
@@ -1732,7 +1732,7 @@ class App:
         return dst, False
 
     def _add_next(self):
-        """Add the waiting videos one by one; MP4s are converted first."""
+        """Add the waiting videos one by one; all but .mov files are converted first."""
         while self._add_queue:
             if self._auto_busy or self._conv_cancel or self._offering or self._picking:
                 if not self._add_waiting:
@@ -1745,7 +1745,7 @@ class App:
                 continue
             self._chose = True
             self._auto_busy = True
-            if src.lower().endswith(".mp4"):
+            if not src.lower().endswith(".mov"):     # a .mov is added as it is
                 try:
                     dst, done = self._converted_path(src)
                 except OSError as e:
