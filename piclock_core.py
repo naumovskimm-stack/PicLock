@@ -505,7 +505,10 @@ class SyncEngine:
     # A paused VLC can stop drawing while it still takes seeks. Its count of
     # drawn pictures not rising is the sign: unpause it briefly, and if that
     # doesn't help, restart it.
-    CHECK_AFTER = 0.3       # s after the last nudge before the count must have risen
+    CHECK_AFTER = 0.7       # s after the last nudge before the count must have risen
+    SETTLE_STILL = 0.12     # s without a new picture after a kick, so none is under way
+    SETTLE_MAX = 0.5
+    HANG_AFTER = 6.0        # s before a restart that hasn't returned counts as hung
     BURST_SEEKS = 8         # while scrubbing: this many seeks ...
     BURST_TIME = 0.5        # ... over at least this long without a picture
     KICK_MAX = 0.5          # s to wait for a picture while unpaused
@@ -523,18 +526,30 @@ class SyncEngine:
         self._running = False
         self._idle = False
         self._recovering = None      # thread restarting a stuck player
+        self._recover_t = 0.0
+        self._hang_logged = False
         self.log = lambda msg: None
         self._start_key = None      # (start TC text, rate) -> parsed seconds, parsed once
         self._start_val = None
         self.reset()
 
     # ---- control ---------------------------------------------------------
-    def wait_recover(self):
-        """Before the video changes: let a restart of the player finish."""
-        with self.lock:
-            if self._recovering:
-                self._recovering.join(timeout=6.0)
+    def wait_recover(self, timeout=6.0):
+        """Before the video changes or PicLock closes: let a restart of the player
+        finish. False if the player is still busy, so it must not be touched."""
+        end = time.monotonic() + timeout
+        if not self.lock.acquire(timeout=timeout):
+            return False
+        try:
+            t = self._recovering
+            if t:
+                t.join(max(0.0, end - time.monotonic()))
+                if t.is_alive():
+                    return False
                 self._recovering = None
+            return True
+        finally:
+            self.lock.release()
 
     def reset(self):
         with self.lock:
@@ -630,8 +645,13 @@ class SyncEngine:
 
         if self._recovering:
             if self._recovering.is_alive():
-                st["state"] = "STOP"
+                st["state"] = "PLAY" if snap.playing else "STOP"
                 st["lock"] = "SYNCING"
+                if now - self._recover_t >= self.HANG_AFTER:
+                    st["stuck"] = st["hang"] = True
+                    if not self._hang_logged:
+                        self._hang_logged = True
+                        self.log("the player's restart hangs: PicLock must be restarted")
                 self.status = st
                 return
             self._recovering = None
@@ -731,6 +751,9 @@ class SyncEngine:
         self.check_at = None
         self.kick_until = None
         self.kick_base = None
+        self.kicked_want = None
+        self.kick_settle = None     # [give up at, last count, when it changed]
+        self.proving = None         # when the first step was taken; None = no steps
         self.stuck_stage = 0        # 0 fine, 1 kicked, 2 restarted, 3 gave up
 
     def _drawn(self):
@@ -739,6 +762,11 @@ class SyncEngine:
         if count is None or self.seek_base is None:
             return True
         if count > self.seek_base:
+            if self.proving is not None and self.kick_until is None:
+                self.log("picture is back, after %s" % ("unpausing" if self.stuck_stage == 1 else
+                                                        "restarting the player" if self.stuck_stage == 2 else
+                                                        "unpausing at a new position"))
+                self.proving = None
             self.stuck_stage = 0
             return True
         return False
@@ -755,7 +783,9 @@ class SyncEngine:
             self.burst_base, self.burst_seeks, self.burst_t = count, 0, now
             return
         self.burst_seeks += 1
-        if self.burst_seeks >= self.BURST_SEEKS and now - self.burst_t >= self.BURST_TIME:
+        # while scrubbing only the unpause; restarting waits until the position rests
+        if self.burst_seeks >= self.BURST_SEEKS and now - self.burst_t >= self.BURST_TIME \
+                and self.stuck_stage == 0:
             self._stuck(now, want)
 
     def _stuck(self, now, want):
@@ -764,28 +794,57 @@ class SyncEngine:
         self.check_at = None
         self.nudges = []
         if self.stuck_stage >= 3:
-            return
-        self.stuck_stage += 1
-        step = ("unpausing", "restarting the player", "giving up: press Play in Pro Tools")[self.stuck_stage - 1]
+            if want == self.kicked_want:
+                return              # one more unpause per new position, no restart
+            step = "unpausing at a new position"
+        else:
+            self.stuck_stage += 1
+            step = ("unpausing", "restarting the player", "giving up: press Play in Pro Tools")[self.stuck_stage - 1]
+        if self.proving is None:
+            self.proving = now
         self.log("picture stuck at video %.3f s (player at %s, %s, %s pictures before, %s now): %s"
                  % (want, p.get_time(), p.state(), self.seek_base, p.pictures(), step))
-        if self.stuck_stage == 1:
+        if self.stuck_stage == 1 or step == "unpausing at a new position":
+            self.kicked_want = want
+            self.kick_settle = None
             self.kick_base = p.pictures()
             self.kick_until = now + self.KICK_MAX
             p.play()
         elif self.stuck_stage == 2:
-            self._recovering = threading.Thread(target=p.recover, name="recover", daemon=True)
+            def restart():
+                t0 = time.monotonic()
+                try:
+                    p.recover()
+                    self.log("restart of the player ended after %.1f s" % (time.monotonic() - t0))
+                except Exception as e:
+                    self.log("restart of the player failed after %.1f s: %r" % (time.monotonic() - t0, e))
+            self._recover_t = now
+            self._hang_logged = False
+            self._recovering = threading.Thread(target=restart, name="recover", daemon=True)
             self._recovering.start()
+        else:
+            self.kicked_want = want
 
     def _kicking(self, now, want, vfd):
         p = self.player
         count = p.pictures()
-        rose = count is not None and count > self.kick_base
-        if not rose and now < self.kick_until:
+        if self.kick_settle is None:
+            rose = count is not None and self.kick_base is not None and count > self.kick_base
+            if not rose and now < self.kick_until:
+                return
+            self.log("unpaused: %s" % ("pictures are coming" if rose else "still no picture"))
+            p.pause()
+            self.kick_settle = [now + self.SETTLE_MAX, count, now]
             return
-        self.log("unpaused: %s" % ("picture is back" if rose else "still no picture"))
+        # a late picture of the unpause must not pass for the one of the next seek
+        end, last, since = self.kick_settle
+        if count != last:
+            self.kick_settle = [end, count, now]
+            since = now
+        if now - since < self.SETTLE_STILL and now < end:
+            return
+        self.kick_settle = None
         self.kick_until = None
-        p.pause()
         self.seek_base = count
         p.seek(want + 0.5 * vfd)
         self.shown = want

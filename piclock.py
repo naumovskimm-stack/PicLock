@@ -2206,7 +2206,8 @@ class App:
                     start = tc or self._embedded_tc
                     if start:       # the new video never runs on the old one's start
                         self.engine.start_tc_text = start
-                    self.engine.wait_recover()
+                    if not self.engine.wait_recover():
+                        raise RuntimeError("Video player hangs: restart PicLock")
                     self.player.load(path)
                     self.engine.reset()
                 self.engine.wake()
@@ -2410,10 +2411,12 @@ class App:
         self._show(self.sb_info, text="%s   |   %s fps   |   offset %+g ms   |   sync %s" %
                                  (name, st.get("rate", "-"), off, err_txt))
         loops = self._loop_text()
+        stuck = ""
         if st.get("stuck"):
-            loops = "Picture stuck: press Play in Pro Tools"
+            stuck = loops = "Video player hangs: restart PicLock" if st.get("hang") else \
+                "Picture stuck: press Play in Pro Tools"
         self._wrap_footer()     # the link's own text changes its width
-        self._show(self.detail, text=self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
+        self._show(self.detail, text=stuck or self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
                    "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
 
     def quit(self):
@@ -2423,15 +2426,17 @@ class App:
             self.cfg["window_geom"] = self.root.geometry()
             self._remember_video_geom()
             save_settings(self.cfg)
+            for w in [self.root] + [c for c in self.root.winfo_children() if isinstance(c, tk.Toplevel)]:
+                w.withdraw()
             self.engine.stop()
-            self.engine.wait_recover()
+            idle = self.engine.wait_recover(1.0)
             # MIDI inputs are not closed: closing one while a message arrives can
             # freeze PicLock. main() ends the process, and Windows closes them.
             # The "PicLock MTC" port is left in place on purpose: Pro Tools only looks
             # for MIDI ports when it starts, so removing it would cut Pro Tools off
             # until it restarts. The next PicLock takes the same port over; Windows
             # removes it on restart.
-            if isinstance(self.player, VLCPlayer):
+            if isinstance(self.player, VLCPlayer) and idle:
                 self.player.unload()
         except Exception:
             log(traceback.format_exc())
