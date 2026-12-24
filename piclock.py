@@ -371,7 +371,6 @@ DEFAULTS = {
     "monitor": -1,
     "fullscreen": True,
     "status_bar": True,
-    "own_player": False,     # test: play DNxHD without VLC
     "last_video": "",
     "video_folder": "",
     "start_tc_default": "01:00:00:00",
@@ -633,7 +632,7 @@ class App:
             log(traceback.format_exc())
             self._vlc_error = str(e)
             self.vlc = None
-            if not (self.own and self.cfg.get("own_player")):
+            if not self.own:
                 self._error(str(e))
         self.player = self.vlc or PlayerBase()
 
@@ -1065,10 +1064,6 @@ class App:
         ttk.Checkbutton(f, text="Status bar under picture", variable=self.statusbar_var,
                         style="Card.TCheckbutton",
                         command=self.toggle_status_bar).pack(side="left", padx=(18, 0))
-        self.own_var = tk.BooleanVar(value=self.cfg.get("own_player", False))
-        self.own_box = ttk.Checkbutton(f, text="PicLock's own player (test)", variable=self.own_var,
-                                       style="Card.TCheckbutton", command=self.toggle_own_player)
-        self.own_box.pack(side="left", padx=(18, 0))
 
         ttk.Label(g, text="Videos", style="Card.TLabel").grid(row=3, column=0, sticky="nw",
                                                               padx=(0, 12), pady=5)
@@ -2437,8 +2432,7 @@ class App:
         self._load_from_pt = from_pt
         self.loading = True
         self.open_btn.state(["disabled"])
-        self.own_box.state(["disabled"])
-        use_own = bool(self.own and self.cfg.get("own_player"))
+        use_own = bool(self.own)         # it takes DNxHD; anything else goes to VLC
         self.file_label.config(text="Loading %s …" % os.path.basename(path))
         self.vinfo.config(text="")
         path = os.path.normpath(path)
@@ -2473,7 +2467,7 @@ class App:
         one of them holds the file. Called with the engine's lock held."""
         if self.still:
             self.still.open(None)
-        why = "own player not available" if self.cfg.get("own_player") and not self.own else ""
+        why = "own player not available" if IS_WIN and not self.own else ""
         player = None
         if use_own:
             if self.vlc and self.vlc.is_loaded():
@@ -2502,19 +2496,9 @@ class App:
             "VLC plays this file: %s" % why if why else "VLC"
         log("player: %s for %s" % (self._player_note, os.path.basename(path)))
 
-    def toggle_own_player(self):
-        self.cfg["own_player"] = bool(self.own_var.get())
-        save_settings(self.cfg)
-        log("own player %s" % ("on" if self.cfg["own_player"] else "off"))
-        path = self._current_video or self._tried     # also one that failed without this player
-        if path and os.path.isfile(path):
-            self._bad.discard(path)
-            self.load_video(path, from_pt=self._load_from_pt)
-
     def _loaded(self, path, err):
         self.loading = False
         self.open_btn.state(["!disabled"])
-        self.own_box.state(["!disabled"])
         if err:
             self.file_label.config(text="(none)")
             self.vinfo.config(text=err.split("\n")[0].rstrip(":"))    # stays after the box is closed
