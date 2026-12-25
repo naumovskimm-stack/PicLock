@@ -54,8 +54,8 @@ PicLock draws the stopped picture with [PyAV](https://github.com/PyAV-Org/PyAV) 
 This FFmpeg holds only the DNxHD decoder, the .mov reader and file access. It is built without GPL or
 non-free parts and without outside libraries (no x264, no x265). The FFmpeg libraries are separate DLLs and
 their source is unchanged. The recipe with every setting is `vendor/build_av.sh`; it rebuilds them, so you
-can swap in your own build. Source: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz (also attached to PicLock
-releases that contain it). PyAV is changed only in its version name and in packing the DLLs with it.
+can swap in your own build. Source: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz (also kept with the PyAV source and build script at
+https://github.com/naumovskimm-stack/PicLock/releases/tag/ffmpeg-sources). PyAV is changed only in its version name and in packing the DLLs with it.
 
 ### PyAV licence
 

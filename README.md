@@ -34,7 +34,7 @@ audio; PicLock keeps the picture locked to it.
 
 ## Download
 
-Get **PicLock.exe** from the [latest release](https://github.com/naumovskimm-stack/PicLock/releases/latest).
+Get the setup file for your Windows from the [latest release](https://github.com/naumovskimm-stack/PicLock/releases/latest).
 It's a single file; put it anywhere and run it. Windows SmartScreen may warn about
 a new unsigned app: choose **More info > Run anyway**.
 
@@ -46,7 +46,7 @@ Pick your Windows:
 - **[Windows 10](#windows-10)** (and older Windows 11): you make the MIDI ports in loopMIDI.
 
 The [latest release](https://github.com/naumovskimm-stack/PicLock/releases/latest) has a setup file for each:
-`PicLock-Setup-...-Windows11.exe` and `PicLock-Setup-...-Windows10.exe`. (`PicLock.exe` on its own also still works.)
+`PicLock-Setup-...-Windows11.exe` and `PicLock-Setup-...-Windows10.exe`.
 
 Both need **VLC 3.x, 64-bit** from [videolan.org](https://www.videolan.org) (the 32-bit VLC will not work).
 
