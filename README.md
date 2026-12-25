@@ -29,11 +29,12 @@ audio; PicLock keeps the picture locked to it.
   own start timecode. Click a video to look at it; it stays until the timecode moves to another video. The list is remembered per session, and
   such a session opens from its list instead of the newest file. **Remove** takes a video off the list only.
 - Reads the start timecode stored in a .mov and sets *Video starts at TC* by itself.
-- To update, download the new setup file from the latest release and run it.
+- Updates itself: when a new release is published here, PicLock offers it on its next start;
+  **Check for updates** (bottom right of the main window) checks any time.
 
 ## Download
 
-Get the setup file for your Windows from the [latest release](https://github.com/naumovskimm-stack/PicLock/releases/latest).
+Get **PicLock.exe** from the [latest release](https://github.com/naumovskimm-stack/PicLock/releases/latest).
 It's a single file; put it anywhere and run it. Windows SmartScreen may warn about
 a new unsigned app: choose **More info > Run anyway**.
 
@@ -45,7 +46,7 @@ Pick your Windows:
 - **[Windows 10](#windows-10)** (and older Windows 11): you make the MIDI ports in loopMIDI.
 
 The [latest release](https://github.com/naumovskimm-stack/PicLock/releases/latest) has a setup file for each:
-`PicLock-Setup-...-Windows11.exe` and `PicLock-Setup-...-Windows10.exe`.
+`PicLock-Setup-...-Windows11.exe` and `PicLock-Setup-...-Windows10.exe`. (`PicLock.exe` on its own also still works.)
 
 Both need **VLC 3.x, 64-bit** from [videolan.org](https://www.videolan.org) (the 32-bit VLC will not work).
 
@@ -165,9 +166,10 @@ Double-click `build_exe.bat`. It downloads [uv](https://docs.astral.sh/uv/) if n
 ## Releasing an update
 
 1. Raise `VERSION` in `piclock.py` (for example `1.2`), run `make_splash.py` and build.
+   While PicLock contains FFmpeg (`vendor/`), every release also needs `PicLock.exe.sha256` and notes that say it
+   uses FFmpeg under LGPL 2.1 and link to `THIRD_PARTY_NOTICES.md` and the `ffmpeg-sources` release (update that one
+   when the FFmpeg or PyAV build changes).
 2. Build both setup files (see the top of `installer/PicLock.iss`), then publish a GitHub release tagged `v1.2` with
-   only the two setup files attached. While PicLock contains FFmpeg (`vendor/`), the notes must say it uses FFmpeg
-   under LGPL 2.1 and link to `THIRD_PARTY_NOTICES.md` and the `ffmpeg-sources` release (update that one when the
-   FFmpeg or PyAV build changes).
-3. The in-app **Update** button needs a `PicLock.exe` release asset, which releases no longer carry. New versions are
-   installed by running the new setup file.
+   `PicLock.exe` (the **Update** button needs it) and the setup files attached; the release notes are what users see.
+3. Installed copies check the latest release when they start (or on **Check for updates**) and offer **Update**: it downloads the exe,
+   verifies its SHA-256 against the release, swaps it in and restarts PicLock.
