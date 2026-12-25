@@ -1,0 +1,10 @@
+This setup is for Windows 11 25H2 or newer.
+
+PicLock also needs two free programs:
+
+1. VLC 3.x, 64-bit, from https://www.videolan.org
+2. Microsoft's "Windows MIDI Services Transports" package (the file ending in -x64.exe),
+   from https://github.com/microsoft/MIDI/releases
+
+Then set up Pro Tools once. The steps are in README.txt in PicLock's folder and at
+https://github.com/naumovskimm-stack/PicLock#setup-once

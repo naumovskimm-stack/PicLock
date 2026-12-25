@@ -1,6 +1,8 @@
 ; PicLock setup file (Inno Setup 6). Per user, no administrator rights, so the in-app updater can
 ; replace PicLock.exe. Build with:
-;   ISCC /DAppVersion=1.7.2 /DSource=<full path of PicLock.exe> /DOutput=<folder> installer\PicLock.iss
+;   ISCC /DWin=11 /DAppVersion=1.7.2 /DSource=<full path of PicLock.exe> /DOutput=<folder> installer\PicLock.iss
+; and again with /DWin=10. Windows 11 25H2+ makes its own MIDI ports; Windows 10 (and older
+; Windows 11) uses loopMIDI, which starts its ports itself.
 ; Add /DTEST for a trial build that installs beside a real PicLock without touching its shortcuts.
 #ifdef TEST
   #define AppName "PicLock installer test"
@@ -21,9 +23,14 @@ DisableDirPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#if Win == "11"
+MinVersion=10.0.26200
+#else
 MinVersion=10.0
+#endif
 OutputDir={#Output}
-OutputBaseFilename=PicLock-Setup-{#AppVersion}
+OutputBaseFilename=PicLock-Setup-{#AppVersion}-Windows{#Win}
+InfoBeforeFile=before-win{#Win}.txt
 SetupIconFile=..\PicLock.ico
 UninstallDisplayIcon={app}\PicLock.exe
 Compression=lzma2
@@ -32,8 +39,9 @@ WizardStyle=modern
 
 [Tasks]
 Name: desktopicon; Description: "Put a PicLock icon on the Desktop"
-; Windows 11 only: there PicLock makes its own MIDI ports (Windows 10 uses loopMIDI's own autostart)
-Name: startup; Description: "At Windows start-up, set up PicLock's connection to Pro Tools (nothing shows on screen)"; MinVersion: 10.0.22000
+#if Win == "11"
+Name: startup; Description: "At Windows start-up, set up PicLock's connection to Pro Tools (nothing shows on screen)"
+#endif
 
 [Files]
 Source: "{#Source}"; DestDir: "{app}"; DestName: "PicLock.exe"; Flags: ignoreversion
@@ -43,7 +51,9 @@ Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; DestName: "THIRD_PARTY_NO
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\PicLock.exe"
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\PicLock.exe"; Tasks: desktopicon
+#if Win == "11"
 Name: "{userstartup}\{#AppName}"; Filename: "{app}\PicLock.exe"; Parameters: "--ports-only"; Tasks: startup
+#endif
 
 [InstallDelete]
 ; unticking the box on a later install removes the start-up entry
@@ -54,8 +64,10 @@ Type: files; Name: "{userstartup}\{#AppName}.lnk"
 Type: files; Name: "{app}\PicLock.exe.old"
 
 [Run]
+#if Win == "11"
 ; make the MIDI ports right away, so Pro Tools can be opened next
 Filename: "{app}\PicLock.exe"; Parameters: "--ports-only"; Tasks: startup; Flags: nowait
+#endif
 Filename: "{app}\PicLock.exe"; Description: "Open PicLock"; Flags: nowait postinstall skipifsilent
 
 [Code]

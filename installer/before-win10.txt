@@ -1,0 +1,15 @@
+This setup is for Windows 10 (and Windows 11 older than 25H2).
+
+PicLock also needs two free programs:
+
+1. VLC 3.x, 64-bit, from https://www.videolan.org
+2. loopMIDI, from https://www.tobias-erichsen.de/software/loopmidi.html
+
+In loopMIDI, create these three ports (type each name, then click +):
+
+   loopMIDI Port
+   PicLock HUI In
+   PicLock HUI Out
+
+and tick "Autostart loopMIDI" in its tray menu. Then set up Pro Tools once. The steps are in
+README.txt in PicLock's folder and at https://github.com/naumovskimm-stack/PicLock#setup-once

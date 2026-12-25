@@ -45,6 +45,9 @@ Pick your Windows:
 - **[Windows 11](#windows-11)** 25H2 or newer: PicLock makes its own MIDI ports.
 - **[Windows 10](#windows-10)** (and older Windows 11): you make the MIDI ports in loopMIDI.
 
+The [latest release](https://github.com/naumovskimm-stack/PicLock/releases/latest) has a setup file for each:
+`PicLock-Setup-...-Windows11.exe` and `PicLock-Setup-...-Windows10.exe`. (`PicLock.exe` on its own also still works.)
+
 Both need **VLC 3.x, 64-bit** from [videolan.org](https://www.videolan.org) (the 32-bit VLC will not work).
 
 ## Windows 11
@@ -111,9 +114,9 @@ next to *Loops* means the two HUI ports are missing in loopMIDI. The first jump 
 shorter than about 0.3 s aren't followed. While PicLock is closed, Pro Tools may say it can't communicate with
 the HUI; that is harmless.
 
-**Open PicLock after Pro Tools (Windows 11):** make a shortcut to `PicLock.exe` in the Startup folder
-(Win+R, `shell:startup`) and add ` --ports-only` to the end of its Target. At each login PicLock then sets up
-its MIDI ports without showing anything, and quits.
+**Open PicLock after Pro Tools (Windows 11):** leave the start-up box ticked in the setup file. At each login
+PicLock then sets up its MIDI ports without showing anything, and quits. Without the setup file, make a shortcut
+to `PicLock.exe` in the Startup folder (Win+R, `shell:startup`) and add ` --ports-only` to the end of its Target.
 
 ## Using it
 
@@ -166,6 +169,7 @@ Double-click `build_exe.bat`. It downloads [uv](https://docs.astral.sh/uv/) if n
    While PicLock contains FFmpeg (`vendor/`), every release also needs `ffmpeg-9.1.tar.xz`, `av-19.1.0.tar.gz` and
    `build_av.sh` attached, `PicLock.exe.sha256`, and notes that say it uses FFmpeg under LGPL 2.1 and link to
    `THIRD_PARTY_NOTICES.md`.
-2. Publish a GitHub release tagged `v1.2` with `PicLock.exe` attached; the release notes are what users see.
+2. Build both setup files (see the top of `installer/PicLock.iss`), then publish a GitHub release tagged `v1.2` with
+   `PicLock.exe` and the setup files attached; the release notes are what users see.
 3. Installed copies check the latest release when they start (or on **Check for updates**) and offer **Update**: it downloads the exe,
    verifies its SHA-256 against the release, swaps it in and restarts PicLock.
