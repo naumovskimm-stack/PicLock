@@ -111,6 +111,10 @@ next to *Loops* means the two HUI ports are missing in loopMIDI. The first jump 
 shorter than about 0.3 s aren't followed. While PicLock is closed, Pro Tools may say it can't communicate with
 the HUI; that is harmless.
 
+**Open PicLock after Pro Tools (Windows 11):** make a shortcut to `PicLock.exe` in the Startup folder
+(Win+R, `shell:startup`) and add ` --ports-only` to the end of its Target. At each login PicLock then sets up
+its MIDI ports without showing anything, and quits.
+
 ## Using it
 
 1. Start PicLock, then Pro Tools.

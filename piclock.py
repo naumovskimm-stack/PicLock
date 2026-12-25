@@ -8,12 +8,15 @@ PicLock creates its own ("PicLock MTC") with Windows MIDI Services, or use
 loopMIDI.
 """
 
+import sys
 import piclock_splash
-piclock_splash.show()      # glass splash first, before the heavy imports
+# --ports-only (Windows start-up): set up the MIDI ports and quit, nothing on screen
+PORTS_ONLY = "--ports-only" in sys.argv[1:]
+if not PORTS_ONLY:
+    piclock_splash.show()  # glass splash first, before the heavy imports
 
 import json
 import os
-import sys
 import threading
 import time
 import traceback
@@ -46,7 +49,7 @@ def error_box(title, msg, parent=None):
 
 
 APP = "PicLock"
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -2751,6 +2754,29 @@ def resource_path(name):
     return os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), name)
 
 
+def create_ports(tries=6, wait=5.0):
+    """Make the MIDI ports Pro Tools looks for, without a window, then return.
+    They stay until Windows restarts, and the next PicLock takes them over."""
+    log("PicLock %s: setting up the MIDI ports only (--ports-only)" % VERSION)
+    dll = resource_path("Windows.Devices.Midi2.dll")
+    todo = [piclock_vport.VirtualPort(dll, log=log)]
+    todo += [piclock_vport.VirtualPort(dll, log, *p) for p in piclock_hui.PORTS]
+    for attempt in range(tries):
+        if attempt:
+            time.sleep(wait)        # right after login the MIDI service may not be up yet
+        failed = []
+        for port in todo:
+            status, msg = port.create()
+            log("port at start-up: %s - %s" % (status, msg))
+            if status == "unavailable":
+                failed.append(port)
+        todo = failed
+        if not todo:
+            return True
+    log("ports at start-up: gave up. Open PicLock before Pro Tools to see why.")
+    return False
+
+
 def main():
     piclock_update.cleanup()      # remove the previous exe left by an update
     win_setup_process()
@@ -2820,4 +2846,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if PORTS_ONLY:
+        create_ports()
+        os._exit(0)
     main()
