@@ -29,8 +29,7 @@ audio; PicLock keeps the picture locked to it.
   own start timecode. Click a video to look at it; it stays until the timecode moves to another video. The list is remembered per session, and
   such a session opens from its list instead of the newest file. **Remove** takes a video off the list only.
 - Reads the start timecode stored in a .mov and sets *Video starts at TC* by itself.
-- Updates itself: when a new release is published here, PicLock offers it on its next start;
-  **Check for updates** (bottom right of the main window) checks any time.
+- To update, download the new setup file from the latest release and run it.
 
 ## Download
 
