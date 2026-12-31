@@ -86,7 +86,10 @@ Both need **VLC 3.x, 64-bit** from [videolan.org](https://www.videolan.org) (the
    - `PicLock HUI In`, for loop playback
    - `PicLock HUI Out`, for loop playback
 
-   Type the two HUI names exactly like that.
+   Type the two HUI names exactly like that; PicLock looks for exactly these names. The two HUI ports
+   carry the loop counter, not timecode: Pro Tools sends the timecode to `loopMIDI Port`, and PicLock
+   picks that port by itself. A port name saved from an earlier loopMIDI setup (for example
+   `loopMIDI Port 33`) is only a leftover: when that port is gone, PicLock falls back to `loopMIDI Port`.
 4. In loopMIDI's tray menu, tick **Autostart loopMIDI**.
 5. Start PicLock, then Pro Tools. If Pro Tools was already open, restart it so it sees the new ports.
 
@@ -106,13 +109,21 @@ Both need **VLC 3.x, 64-bit** from [videolan.org](https://www.videolan.org) (the
 ## Loop playback
 
 In loop playback Pro Tools jumps back, but the timecode it sends keeps counting. So that the picture loops too,
-PicLock also reads Pro Tools' main counter, by posing as a HUI mixing controller. It only answers Pro Tools'
-"are you there?"; it never presses a button or moves a fader.
+PicLock also reads Pro Tools' main counter — the HUI counter over the `PicLock HUI In` / `PicLock HUI Out`
+ports, not the MTC, which stays the playback clock — by posing as a HUI mixing controller. It only answers
+Pro Tools' "are you there?"; it never presses a button or moves a fader.
 
-The bottom line says why when loops aren't being followed. On Windows 10, *"Windows MIDI Services isn't running"*
-next to *Loops* means the two HUI ports are missing in loopMIDI. The first jump back shows a moment late, and loops
-shorter than about 0.3 s aren't followed. While PicLock is closed, Pro Tools may say it can't communicate with
-the HUI; that is harmless.
+The bottom line says why when loops aren't being followed. *"add a HUI in Pro Tools"* means Pro Tools is not
+pinging the HUI: check **Setup > Peripherals > MIDI Controllers** (Type HUI, Receive From **PicLock HUI In**,
+Send To **PicLock HUI Out**) and **GEN MTC**, then restart Pro Tools so the session picks the controller up.
+
+On Windows 10, the log line *"MIDI port: unavailable - Windows MIDI Services isn't running"* is normal: that
+is about PicLock's own MTC port, which Windows 10 cannot create, and loopMIDI replaces it. A *Loops* line
+saying *"Windows MIDI Services isn't running"* (bottom line: *"not working: ..."*) instead means loopMIDI
+isn't running or the two HUI ports are missing there.
+
+The first jump back shows a moment late, and loops shorter than about 0.3 s aren't followed. While PicLock is
+closed, Pro Tools may say it can't communicate with the HUI; that is harmless.
 
 **Open PicLock after Pro Tools (Windows 11):** leave the start-up box ticked in the setup file. At each login
 PicLock then sets up its MIDI ports without showing anything, and quits. Without the setup file, make a shortcut
@@ -198,3 +209,8 @@ Double-click `build_exe.bat`. It downloads [uv](https://docs.astral.sh/uv/) if n
    `PicLock.exe` (the **Update** button needs it) and the setup files attached; the release notes are what users see.
 3. Installed copies check the latest release when they start (or on **Check for updates**) and offer **Update**: it downloads the exe,
    verifies its SHA-256 against the release, swaps it in and restarts PicLock.
+
+## Checks
+
+Scripts in `checks/`: `check_rx.py` (RX following, no RX or Pro Tools needed), `check_settings.py` (an older
+install's settings are kept) and `check_rx_live.py <video.mov> <out folder>` (against a running RX).
