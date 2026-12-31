@@ -129,7 +129,9 @@ or changes anything in it.
 AudioSuite window with one picture of that window, kept in memory only. Leave the window open and not
 minimised (other windows may cover it). If it can't be read, the bottom line says so.
 
-- The bottom line says **Following RX**, or why it isn't.
+There is nothing to switch on or set up in PicLock.
+
+- If PicLock can't follow RX, the bottom line says why.
 - Set RX's time format to **h:m:s.ms**, counted from the start of the file.
 - **Send one clip at a time.** A file you open in RX yourself has no place in the session, so it isn't followed.
 - With 29.97 video and *Timecode rate* on Auto, press Play in Pro Tools once first: until then PicLock can't tell
@@ -137,7 +139,7 @@ minimised (other windows may cover it). If it can't be read, the bottom line say
 - If you delete, insert or stretch time in RX, the picture after that point is off until you send the clip again.
   PicLock can't see such an edit.
 - If there is less audio before the selection than the Handle length, the picture may be off for that clip.
-- **RX picture offset** is used instead of *Picture offset* while following RX. RX Monitor and ASIO add their own delay.
+- *Picture offset* applies to Pro Tools only. RX Monitor and ASIO add their own delay, which PicLock doesn't correct.
 - Not tried yet: Reference mode, a second RX Connect tab, ASIO, RX Monitor, and frame rates other than 25.
 
 ## Using it

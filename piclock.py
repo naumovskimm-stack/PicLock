@@ -50,7 +50,7 @@ def error_box(title, msg, parent=None):
 
 
 APP = "PicLock"
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 IS_WIN = sys.platform.startswith("win")
 
 _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
@@ -372,8 +372,6 @@ DEFAULTS = {
     "midi_port": "",
     "rate": "Auto",
     "offset_ms": 0.0,
-    "follow_rx": True,          # show the picture for a clip played in iZotope RX
-    "rx_offset_ms": 0.0,        # used instead of offset_ms while following RX
     "monitor": -1,
     "fullscreen": True,
     "status_bar": True,
@@ -578,9 +576,7 @@ class App:
         self.cfg = load_settings()
         # Pro Tools, or a clip playing in iZotope RX while Pro Tools is stopped
         self.pt = MTCReceiver()
-        self.rx = piclock_rx.RXFollower(enabled=bool(self.cfg["follow_rx"]), log=log,
-                                        wake=self.pt.activity.set)
-        self.rx.offset_ms = float(self.cfg["rx_offset_ms"])
+        self.rx = piclock_rx.RXFollower(log=log, wake=self.pt.activity.set)
         self.mtc = piclock_rx.SourceSwitch(self.pt, self.rx, log=log)
         self.player = None
         self.midi = None
@@ -1038,18 +1034,6 @@ class App:
         ttk.Button(f, text="+1 frame", command=lambda: self.nudge(1)).pack(side="left", padx=(6, 0))
         ttk.Button(f, text="Reset", command=lambda: self.set_offset(0)).pack(side="left", padx=(6, 0))
         ttk.Label(f, text="+ = picture earlier", style="Muted.Card.TLabel").pack(side="left", padx=(10, 0))
-
-        f = self._row(g, 4, "iZotope RX")
-        self.follow_rx_var = tk.BooleanVar(value=bool(self.cfg["follow_rx"]))
-        ttk.Checkbutton(f, text="Follow iZotope RX", variable=self.follow_rx_var,
-                        style="Card.TCheckbutton", command=self.apply_follow_rx).pack(side="left")
-        ttk.Label(f, text="RX picture offset (ms)", style="Card.TLabel").pack(side="left", padx=(18, 8))
-        self.rx_offset_var = tk.StringVar(value="%g" % float(self.cfg["rx_offset_ms"]))
-        sp = ttk.Spinbox(f, from_=-2000, to=2000, increment=5, width=7, font=(MONO, 10),
-                         textvariable=self.rx_offset_var, command=self.apply_rx_offset)
-        sp.pack(side="left")
-        sp.bind("<Return>", lambda ev: self.apply_rx_offset())
-        sp.bind("<FocusOut>", lambda ev: self.apply_rx_offset())
 
         # ---- video card ----
         g = self._card(outer, "VIDEO")
@@ -2592,24 +2576,6 @@ class App:
                 self._refresh_list()
         save_settings(self.cfg)
 
-    def apply_follow_rx(self):
-        on = self.follow_rx_var.get()
-        log("follow iZotope RX: %s" % ("on" if on else "off"))
-        self.rx.set_enabled(on)
-        self.engine.wake()
-        self.cfg["follow_rx"] = on
-        save_settings(self.cfg)
-
-    def apply_rx_offset(self):
-        try:
-            ms = float(self.rx_offset_var.get().replace(",", "."))
-        except ValueError:
-            return
-        self.rx.offset_ms = ms
-        self.engine.wake()
-        self.cfg["rx_offset_ms"] = ms
-        save_settings(self.cfg)
-
     def start_from_mtc(self):
         # Pro Tools' own position, also while the picture follows RX
         pos = self.pt.snapshot().position(self.engine.rate)
@@ -2730,7 +2696,6 @@ class App:
         name = os.path.basename(getattr(self.player, "path", "") or "")
         rx_note = self.mtc.status()
         if self.mtc.from_rx:
-            name = "%s   |   %s" % (rx_note, name)
             off = self.rx.offset_ms
         self._show(self.sb_tc, text=tc)
         sb_key = lock if show_lock else state

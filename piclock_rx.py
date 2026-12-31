@@ -27,6 +27,7 @@ TITLE = re.compile(r"^iZotope RX (\d+)\b.*Audio Editor - (.+?)\s*\*?$")
 TITLE_NO_FILE = re.compile(r"^iZotope RX (\d+)\b.*Audio Editor\s*$")
 TIME_FORMAT = "h:m:s.ms"        # the only clock format measured
 TRANSPORT = ("Play", "Stop")
+NO_FILE = "no file is open"
 NEED_TC = "press Play in Pro Tools once (29.97 drop or non-drop isn't known yet)"
 
 # --------------------------------------------------------------------------
@@ -434,11 +435,10 @@ class RXFollower:
 
     POLL_PLAY = 0.008       # s
     POLL_STOP = 0.04
-    POLL_AWAY = 1.0         # no RX, or following off
+    POLL_AWAY = 1.0         # no RX
     CLIP_EVERY = 0.1
 
-    def __init__(self, enabled=True, log=print, wake=None):
-        self.enabled = enabled
+    def __init__(self, log=print, wake=None):
         self.log = log
         self.wake = wake or (lambda: None)
         self.track = RXTrack()
@@ -453,17 +453,8 @@ class RXFollower:
         self._thread = threading.Thread(target=self._run, daemon=True, name="piclock-rx")
         self._thread.start()
 
-    def set_enabled(self, on):
-        self.enabled = on
-        if not on:
-            self.track.clear("")
-        self._kick.set()
-
     def state(self, now=None):
-        s = self.track.state(time.perf_counter() if now is None else now)
-        if not self.enabled:
-            s.usable, s.playing, s.pos, s.problem = False, False, None, ""
-        return s
+        return self.track.state(time.perf_counter() if now is None else now)
 
     def _note(self, text):
         if text != self._logged:
@@ -480,11 +471,6 @@ class RXFollower:
         while True:
             wait = self.POLL_AWAY
             try:
-                if not self.enabled:
-                    self._note("")
-                    self._kick.wait(wait)
-                    self._kick.clear()
-                    continue
                 found = find_rx_window()
                 if found is None:
                     self.track.clear("")
@@ -496,7 +482,7 @@ class RXFollower:
                     hwnd, version, tab = found
                     import ctypes
                     if not tab:
-                        self.track.fail("no file is open")
+                        self.track.fail(NO_FILE)
                         key = None
                     elif ctypes.windll.user32.IsHungAppWindow(hwnd):
                         self.track.fail("RX is busy", tab)
@@ -627,7 +613,7 @@ class SourceSwitch:
             elif not rx.usable:
                 self.from_rx = False
                 self._seen = rx.moves
-                reason = rx.problem or "RX is closed or following is off"
+                reason = rx.problem or "RX is closed"
             elif self.rate_unknown(pt):
                 self.from_rx = False
                 self._seen = rx.moves
@@ -648,14 +634,12 @@ class SourceSwitch:
         return RXSnapshot(pt, rx, self.rx.offset_ms)
 
     def status(self, now=None):
-        """What the window says about RX, "" when there is nothing to say."""
+        """What the window says about RX: only why it isn't followed, "" otherwise."""
         rx = self.rx.state(now)
-        if self.from_rx:
-            return "Following RX: %s" % rx.tab
+        if self.from_rx or rx.problem == NO_FILE:     # nothing open: nothing to follow
+            return ""
         if rx.problem:
             return "RX: %s - following Pro Tools" % rx.problem
         if rx.usable and self.rate_unknown(self.pt.snapshot(now)):
             return "RX: %s" % NEED_TC
-        if rx.usable:
-            return "RX ready: %s" % rx.tab
         return ""

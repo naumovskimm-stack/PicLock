@@ -1,6 +1,6 @@
 ; PicLock setup file (Inno Setup 6). Per user, no administrator rights, so the in-app updater can
 ; replace PicLock.exe. Build with:
-;   ISCC /DWin=11 /DAppVersion=1.8.1 /DSource=<full path of PicLock.exe> /DOutput=<folder> installer\PicLock.iss
+;   ISCC /DWin=11 /DAppVersion=1.8.2 /DSource=<full path of PicLock.exe> /DOutput=<folder> installer\PicLock.iss
 ; and again with /DWin=10. Windows 11 25H2+ makes its own MIDI ports; Windows 10 (and older
 ; Windows 11) uses loopMIDI, which starts its ports itself.
 ; Add /DTEST for a trial build that installs beside a real PicLock without touching its shortcuts.
