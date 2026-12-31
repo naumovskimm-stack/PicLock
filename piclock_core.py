@@ -667,9 +667,11 @@ class SyncEngine:
             now = time.perf_counter()
         p = self.player
         exact = p.exact
-        snap = self.mtc.snapshot(now)
         loaded = p.is_loaded()
         vfps = normalize_fps(p.fps()) if loaded else 0.0
+        # the RX switch needs both to know whether the timecode rate is a guess
+        self.mtc.video_fps, self.mtc.rate_setting = vfps, self.rate_setting
+        snap = self.mtc.snapshot(now)
         self.rate = rate = resolve_rate(self.rate_setting, snap.mtc_type, vfps)
         self.mtc.tc_rate = rate
         pos = snap.position(rate)

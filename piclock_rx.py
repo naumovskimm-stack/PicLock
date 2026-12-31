@@ -23,6 +23,7 @@ TITLE = re.compile(r"^iZotope RX (\d+)\b.*Audio Editor - (.+?)\s*\*?$")
 TITLE_NO_FILE = re.compile(r"^iZotope RX (\d+)\b.*Audio Editor\s*$")
 TIME_FORMAT = "h:m:s.ms"        # the only clock format measured
 TRANSPORT = ("Play", "Stop")
+NEED_TC = "press Play in Pro Tools once (29.97 drop or non-drop isn't known yet)"
 
 # --------------------------------------------------------------------------
 # The clip RX Connect left on disk
@@ -99,24 +100,64 @@ def connect_folder(version):
                         "Connect")
 
 
-def find_sent_clip(folder, tab):
-    """(path, "") of the clip RX Connect sent to this tab, or (None, why not)."""
-    want = re.compile(re.escape(tab) + r" \[rx-connect\] \d+ ready\.wav$", re.IGNORECASE)
-    found = []
+def sent_files(folder, tab):
+    """{path: (clip number, mtime in ns, size)} of the files RX Connect left for this tab."""
+    want = re.compile(re.escape(tab) + r" \[rx-connect\] (\d+) ready\.wav$", re.IGNORECASE)
+    found = {}
     try:
         with os.scandir(folder) as it:
             for e in it:
-                if want.match(e.name):
-                    found.append((e.stat().st_mtime, e.path))
+                m = want.match(e.name)
+                if m:
+                    st = os.stat(e.path)
+                    found[e.path] = (int(m.group(1)), st.st_mtime_ns, st.st_size)
     except OSError:
         pass
-    if not found:
-        return None, "this file has no position in the session"
-    newest = max(found)[0]
-    # several files written by one send; older ones are left from earlier sends
-    if sum(1 for t, _ in found if newest - t < 30.0) > 1:
-        return None, "several clips were sent at once: send one clip"
-    return max(found)[1], ""
+    return found
+
+
+class LastSend:
+    """Which of a tab's files the last send wrote. Ages alone can't say: after two
+    clips, one clip sent soon after leaves the old second file looking just as new.
+    So note which files change from one look to the next. Every send writes clip 1."""
+
+    APART = 30.0        # s: files further apart than this come from different sends
+    REWRITE = 2.0       # s: clip 1 written again after this long quiet is a new send
+
+    def __init__(self):
+        self._files = None      # as they were at the last look
+        self._batch = set()
+        self._changed = {}      # path: when a change was last seen
+        self._last = -1e9       # when any change was last seen
+
+    def look(self, files, now):
+        """The paths of the last send."""
+        if self._files is None:             # nothing to compare with: ages only
+            self._batch = set(files)
+            self._changed = dict.fromkeys(files, -1e9)
+        else:
+            changed = [p for p in files if files[p] != self._files.get(p)]
+            if changed:
+                again = any(files[p][0] == 1 and p in self._changed
+                            and now - self._changed[p] >= self.REWRITE for p in changed)
+                for p in changed:
+                    self._changed[p] = now
+                if now - self._last > self.APART:
+                    self._batch = set(changed)
+                elif again:
+                    self._batch = {p for p in self._batch.union(changed)
+                                   if now - self._changed[p] < self.REWRITE}
+                else:
+                    self._batch.update(changed)
+                self._last = now
+        self._files = files
+        self._batch &= set(files)
+        if not self._batch:
+            self._batch = set(files)
+        if self._batch:
+            newest = max(files[p][1] for p in self._batch)
+            self._batch = {p for p in self._batch if newest - files[p][1] < self.APART * 1e9}
+        return self._batch
 
 
 class ClipWatch:
@@ -127,6 +168,7 @@ class ClipWatch:
 
     def __init__(self, folder_of=connect_folder):
         self.folder_of = folder_of
+        self._sends = {}        # (folder, tab): LastSend
         self._seen = None       # (path, mtime, size)
         self._since = 0.0
         self._read = None       # the signature that was read
@@ -134,10 +176,14 @@ class ClipWatch:
 
     def look(self, version, tab, now):
         """((start, length), "") or (None, why not)."""
-        path, why = find_sent_clip(self.folder_of(version), tab)
-        if path is None:
+        folder = self.folder_of(version)
+        files = sent_files(folder, tab)
+        send = self._sends.setdefault((folder, tab), LastSend()).look(files, now)
+        if len(send) != 1:
             self._seen = self._read = None
-            return None, why
+            return None, ("several clips were sent at once: send one clip" if send
+                          else "this file has no position in the session")
+        path, = send
         try:
             st = os.stat(path)
         except OSError:
@@ -506,6 +552,15 @@ class SourceSwitch:
         self._pt_tc = None
         self._pt_until = -10.0
         self._seen = 0          # RX moves already answered
+        self.video_fps = 0.0    # both set by the sync engine
+        self.rate_setting = "Auto"
+        self._asked = False     # NEED_TC is in the log
+
+    def rate_unknown(self, pt):
+        """At 29.97 without timecode from Pro Tools the rate would be a guess, and
+        at 10 hours drop and non-drop are 36 s apart."""
+        return (self.rate_setting in ("", "Auto") and pt.mtc_type is None
+                and abs(self.video_fps - 30000 / 1001) < 0.02)
 
     # what the sync engine uses besides snapshot()
     @property
@@ -544,6 +599,13 @@ class SourceSwitch:
                 self.from_rx = False
                 self._seen = rx.moves
                 reason = rx.problem or "RX is closed or following is off"
+            elif self.rate_unknown(pt):
+                self.from_rx = False
+                self._seen = rx.moves
+                reason = NEED_TC
+                if not self._asked:
+                    self._asked = True
+                    self.log("RX: %s" % NEED_TC)
             elif rx.moves != self._seen and now >= self._pt_until:
                 self.from_rx = True
                 self._seen = rx.moves
@@ -563,6 +625,8 @@ class SourceSwitch:
             return "Following RX: %s" % rx.tab
         if rx.problem:
             return "RX: %s - following Pro Tools" % rx.problem
+        if rx.usable and self.rate_unknown(self.pt.snapshot(now)):
+            return "RX: %s" % NEED_TC
         if rx.usable:
             return "RX ready: %s" % rx.tab
         return ""

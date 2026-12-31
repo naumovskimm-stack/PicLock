@@ -128,6 +128,8 @@ or changes anything in it.
 - The bottom line says **Following RX**, or why it isn't.
 - Set RX's time format to **h:m:s.ms**, counted from the start of the file.
 - **Send one clip at a time.** A file you open in RX yourself has no place in the session, so it isn't followed.
+- With 29.97 video and *Timecode rate* on Auto, press Play in Pro Tools once first: until then PicLock can't tell
+  drop from non-drop, and it doesn't follow RX.
 - If you delete, insert or stretch time in RX, the picture after that point is off until you send the clip again.
   PicLock can't see such an edit.
 - **RX picture offset** is used instead of *Picture offset* while following RX. RX Monitor and ASIO add their own delay.
