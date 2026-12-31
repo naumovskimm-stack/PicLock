@@ -2,10 +2,12 @@
 Following iZotope RX: a clip sent from Pro Tools with RX Connect plays in the RX
 Audio Editor and the picture goes with it.
 
-position = where the sent clip starts (the time stamp in its file) + RX's clock.
+position = where the sent file starts (its time stamp, less the Handle length set
+in Pro Tools) + RX's clock.
 
 PicLock only reads: RX's window title (the active tab), its clock and transport
-button through Windows UI Automation, and the header of the sent clip. It never
+button through Windows UI Automation, the header of the sent clip, and a picture
+of Pro Tools' AudioSuite window for the Handle length (piclock_handle). It never
 clicks, moves or changes anything. RX is read on a thread of its own, never the
 window's thread: a busy RX can block a read. No GUI imports here.
 """
@@ -18,6 +20,8 @@ import struct
 import sys
 import threading
 import time
+
+import piclock_handle
 
 TITLE = re.compile(r"^iZotope RX (\d+)\b.*Audio Editor - (.+?)\s*\*?$")
 TITLE_NO_FILE = re.compile(r"^iZotope RX (\d+)\b.*Audio Editor\s*$")
@@ -165,9 +169,14 @@ class ClipWatch:
     so it is read again whenever its time or size changes."""
 
     SETTLE = 0.2        # s a file must stay the same before it is read
+    HANDLE_AGAIN = 1.0  # s before another try when the Handle length can't be read
 
-    def __init__(self, folder_of=connect_folder):
+    def __init__(self, folder_of=connect_folder, handle_of=piclock_handle.read_handle, log=None):
         self.folder_of = folder_of
+        self.handle_of = handle_of
+        self.log = log or (lambda text: None)
+        self._handles = {}      # signature of a sent file: its Handle length
+        self._no_handle = None  # (signature, when, why)
         self._sends = {}        # (folder, tab): LastSend
         self._seen = None       # (path, mtime, size)
         self._since = 0.0
@@ -175,7 +184,7 @@ class ClipWatch:
         self._result = (None, "reading the sent clip")
 
     def look(self, version, tab, now):
-        """((start, length), "") or (None, why not)."""
+        """((where the file starts, its length), "") or (None, why not)."""
         folder = self.folder_of(version)
         files = sent_files(folder, tab)
         send = self._sends.setdefault((folder, tab), LastSend()).look(files, now)
@@ -203,7 +212,27 @@ class ClipWatch:
             except (OSError, ValueError, struct.error) as e:
                 self._since = now       # try again shortly
                 return None, "can't read the sent clip (%s)" % e
-        return self._result
+        return self._with_handle(sig, now)
+
+    def _with_handle(self, sig, now):
+        """The time stamp is the selection's start; the file begins the Handle
+        length earlier. Read once per send, and never guessed."""
+        start, length = self._result[0]
+        handle = self._handles.get(sig)
+        if handle is None:
+            last = self._no_handle
+            if last and last[0] == sig and now - last[1] < self.HANDLE_AGAIN:
+                return None, last[2]
+            handle, why = self.handle_of()
+            if handle is not None and handle > 0 and length <= 2 * handle:
+                handle, why = None, ("Pro Tools' Handle length is %.2f s, too long for this "
+                                     "%.2f s clip: send it again" % (handle, length))
+            if handle is None:
+                self._no_handle = (sig, now, why)
+                return None, why
+            self._handles[sig] = handle
+            self.log("RX: Handle length %.2f s read from Pro Tools" % handle)
+        return (start - handle, length), ""
 
 
 # --------------------------------------------------------------------------
@@ -444,7 +473,7 @@ class RXFollower:
 
     def _run(self):
         window = None
-        clips = ClipWatch()
+        clips = ClipWatch(log=self.log)
         clip = why = key = None
         looked = 0.0
         moves = 0

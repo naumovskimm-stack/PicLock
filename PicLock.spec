@@ -6,7 +6,11 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[('PicLock.ico', '.'), ('splash_100.bin', '.'), ('splash_150.bin', '.'), ('splash_200.bin', '.'), ('Windows.Devices.Midi2.dll', '.'), ('THIRD_PARTY_NOTICES.md', '.'), ('vendor/FFMPEG-COPYING.LGPLv2.1.txt', '.')],
-    hiddenimports=['comtypes.stream'],     # comtypes reads RX (piclock_rx)
+    hiddenimports=['comtypes.stream',      # comtypes reads RX (piclock_rx)
+        # Windows' text reading, for Pro Tools' Handle length (piclock_handle)
+        'winrt.windows.media.ocr', 'winrt.windows.graphics.imaging', 'winrt.windows.foundation',
+        'winrt.windows.foundation.collections', 'winrt.windows.globalization',
+        'winrt.windows.storage.streams'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
