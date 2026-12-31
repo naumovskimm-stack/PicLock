@@ -27,6 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import piclock_glass as glass
 import piclock_pt
 import piclock_hui
+import piclock_rx
 import piclock_vport
 import piclock_update
 import piclock_convert
@@ -371,6 +372,8 @@ DEFAULTS = {
     "midi_port": "",
     "rate": "Auto",
     "offset_ms": 0.0,
+    "follow_rx": True,          # show the picture for a clip played in iZotope RX
+    "rx_offset_ms": 0.0,        # used instead of offset_ms while following RX
     "monitor": -1,
     "fullscreen": True,
     "status_bar": True,
@@ -573,7 +576,12 @@ class App:
         root.report_callback_exception = lambda exc, val, tb: log("error: %s: %s (line %s)" % (
             exc.__name__, val, tb.tb_lineno if tb else "?"))
         self.cfg = load_settings()
-        self.mtc = MTCReceiver()
+        # Pro Tools, or a clip playing in iZotope RX while Pro Tools is stopped
+        self.pt = MTCReceiver()
+        self.rx = piclock_rx.RXFollower(enabled=bool(self.cfg["follow_rx"]), log=log,
+                                        wake=self.pt.activity.set)
+        self.rx.offset_ms = float(self.cfg["rx_offset_ms"])
+        self.mtc = piclock_rx.SourceSwitch(self.pt, self.rx, log=log)
         self.player = None
         self.midi = None
         self.hui = None               # HUI connection, to follow Pro Tools loops
@@ -646,10 +654,11 @@ class App:
         self.engine.offset_ms = float(self.cfg["offset_ms"])
         self.engine.start_tc_text = self.cfg.get("start_tc_default", "00:00:00:00")
         self.engine.start()
+        self.rx.start()
 
         # MIDI
         try:
-            self.midi = MidiInput(self.mtc)
+            self.midi = MidiInput(self.pt)
         except Exception as e:
             log(traceback.format_exc())
             self._error("MIDI could not be initialised:\n%r" % e)
@@ -662,7 +671,7 @@ class App:
         self.vport.start(lambda st, msg: setattr(self, "_vport_result", (st, msg)))
         self.root.after(100, self._vport_poll)
         # reads Pro Tools' counter, so the picture loops when its playback does
-        self.hui = piclock_hui.HuiLink(self.mtc, resource_path("Windows.Devices.Midi2.dll"), log=log)
+        self.hui = piclock_hui.HuiLink(self.pt, resource_path("Windows.Devices.Midi2.dll"), log=log)
         self.hui.open()
 
         # Video: taken once from the session open in Pro Tools; if there is none,
@@ -1029,6 +1038,18 @@ class App:
         ttk.Button(f, text="+1 frame", command=lambda: self.nudge(1)).pack(side="left", padx=(6, 0))
         ttk.Button(f, text="Reset", command=lambda: self.set_offset(0)).pack(side="left", padx=(6, 0))
         ttk.Label(f, text="+ = picture earlier", style="Muted.Card.TLabel").pack(side="left", padx=(10, 0))
+
+        f = self._row(g, 4, "iZotope RX")
+        self.follow_rx_var = tk.BooleanVar(value=bool(self.cfg["follow_rx"]))
+        ttk.Checkbutton(f, text="Follow iZotope RX", variable=self.follow_rx_var,
+                        style="Card.TCheckbutton", command=self.apply_follow_rx).pack(side="left")
+        ttk.Label(f, text="RX picture offset (ms)", style="Card.TLabel").pack(side="left", padx=(18, 8))
+        self.rx_offset_var = tk.StringVar(value="%g" % float(self.cfg["rx_offset_ms"]))
+        sp = ttk.Spinbox(f, from_=-2000, to=2000, increment=5, width=7, font=(MONO, 10),
+                         textvariable=self.rx_offset_var, command=self.apply_rx_offset)
+        sp.pack(side="left")
+        sp.bind("<Return>", lambda ev: self.apply_rx_offset())
+        sp.bind("<FocusOut>", lambda ev: self.apply_rx_offset())
 
         # ---- video card ----
         g = self._card(outer, "VIDEO")
@@ -2571,8 +2592,27 @@ class App:
                 self._refresh_list()
         save_settings(self.cfg)
 
+    def apply_follow_rx(self):
+        on = self.follow_rx_var.get()
+        log("follow iZotope RX: %s" % ("on" if on else "off"))
+        self.rx.set_enabled(on)
+        self.engine.wake()
+        self.cfg["follow_rx"] = on
+        save_settings(self.cfg)
+
+    def apply_rx_offset(self):
+        try:
+            ms = float(self.rx_offset_var.get().replace(",", "."))
+        except ValueError:
+            return
+        self.rx.offset_ms = ms
+        self.engine.wake()
+        self.cfg["rx_offset_ms"] = ms
+        save_settings(self.cfg)
+
     def start_from_mtc(self):
-        pos = self.engine.session_position()
+        # Pro Tools' own position, also while the picture follows RX
+        pos = self.pt.snapshot().position(self.engine.rate)
         if pos is None:
             self._dialog("No timecode received yet",
                          note="Park Pro Tools on the first frame of the video (press play and stop "
@@ -2688,6 +2728,10 @@ class App:
             off = 0.0
         self._show(self.stats, text="Sync %s  ·  Speed %.3f×" % (err_txt, st.get("speed", 1.0)))
         name = os.path.basename(getattr(self.player, "path", "") or "")
+        rx_note = self.mtc.status()
+        if self.mtc.from_rx:
+            name = "%s   |   %s" % (rx_note, name)
+            off = self.rx.offset_ms
         self._show(self.sb_tc, text=tc)
         sb_key = lock if show_lock else state
         self._show_pill(self.sb_state, "● " + (sb_key or "—"), sb_key)
@@ -2701,7 +2745,8 @@ class App:
         if st.get("problem"):
             stuck = loops = st["problem"]
         self._wrap_footer()     # the link's own text changes its width
-        self._show(self.detail, text=stuck or self._update_status or "   ·   ".join(t for t in (loops, self._auto_msg) if t) or
+        self._show(self.detail, text=stuck or self._update_status or
+                   "   ·   ".join(t for t in (rx_note, loops, self._auto_msg) if t) or
                    "Seek lead %.0f ms   %s" % (st.get("seek_lead_ms", 0), st.get("detail", "")))
 
     def quit(self):

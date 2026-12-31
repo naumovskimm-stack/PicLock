@@ -710,7 +710,9 @@ class SyncEngine:
         if bad:
             st["detail"] = bad
         vfd = 1.0 / vfps if vfps > 1 else rate.frame_dur
-        target = pos - start + self.offset_ms / 1000.0
+        # a source with its own picture offset (RX) brings it along
+        offset_ms = getattr(snap, "offset_ms", None)
+        target = pos - start + (self.offset_ms if offset_ms is None else offset_ms) / 1000.0
         length = p.length()
         last_frame = max(0.0, length - vfd) if length > 0 else float("inf")
         in_range = 0.0 <= target <= last_frame

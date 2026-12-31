@@ -118,6 +118,21 @@ the HUI; that is harmless.
 PicLock then sets up its MIDI ports without showing anything, and quits. Without the setup file, make a shortcut
 to `PicLock.exe` in the Startup folder (Win+R, `shell:startup`) and add ` --ports-only` to the end of its Target.
 
+## iZotope RX
+
+Send a clip from Pro Tools with **RX Connect**, play it in the RX Audio Editor, and PicLock shows the matching
+picture. Click, play or loop in RX and the picture follows; as soon as Pro Tools plays or moves, PicLock follows
+Pro Tools again. PicLock only reads RX (its clock, Play button and the sent file's time stamp). It never clicks
+or changes anything in it.
+
+- The bottom line says **Following RX**, or why it isn't.
+- Set RX's time format to **h:m:s.ms**, counted from the start of the file.
+- **Send one clip at a time.** A file you open in RX yourself has no place in the session, so it isn't followed.
+- If you delete, insert or stretch time in RX, the picture after that point is off until you send the clip again.
+  PicLock can't see such an edit.
+- **RX picture offset** is used instead of *Picture offset* while following RX. RX Monitor and ASIO add their own delay.
+- Not tried yet: Reference mode, a second RX Connect tab, ASIO, RX Monitor, and frame rates other than 25.
+
 ## Using it
 
 1. Start PicLock, then Pro Tools.
@@ -158,6 +173,7 @@ Double-click `build_exe.bat`. It downloads [uv](https://docs.astral.sh/uv/) if n
 | `piclock_pt.py` | finds the video of the open Pro Tools session |
 | `piclock_vport.py` | creates PicLock's MIDI ports (Windows MIDI Services) |
 | `piclock_hui.py` | loop playback: reads Pro Tools' counter as a HUI controller |
+| `piclock_rx.py` | follows a clip playing in iZotope RX |
 | `piclock_convert.py` | Convert video (ffmpeg) and reading a .mov's start timecode |
 | `piclock_update.py` | update check and install from this repository's releases |
 | `Windows.Devices.Midi2.dll` | Microsoft's Windows MIDI Services API (MIT) - see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |

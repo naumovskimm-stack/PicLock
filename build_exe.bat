@@ -23,7 +23,7 @@ echo Building... a temporary Python is downloaded into uv's cache.
 uv run --no-project --python 3.12 --with pillow --with numpy python make_splash.py
 if errorlevel 1 goto failed
 :: "av" is our own small build in vendor\ (LGPL ffmpeg). Never plain "av": that brings x264 back.
-uv run --no-project --python 3.12 --with pyinstaller --with pillow --with python-vlc --with python-rtmidi --with tkinterdnd2 --with "vendor\av-19.1.0+piclock1-cp312-abi3-win_amd64.whl" ^
+uv run --no-project --python 3.12 --with pyinstaller --with pillow --with python-vlc --with python-rtmidi --with tkinterdnd2 --with comtypes --with "vendor\av-19.1.0+piclock1-cp312-abi3-win_amd64.whl" ^
   pyinstaller --noconfirm --clean PicLock.spec
 if errorlevel 1 goto failed
 
